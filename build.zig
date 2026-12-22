@@ -40,9 +40,22 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(flacontainer_lib);
 
     // Docs
+    // The docs have their own root, so that they list both public modules.
+    const docs_obj = b.addObject(.{
+        .name = "docs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("modules/docs/docs.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "flacontainer", .module = flacontainer },
+                .{ .name = "ziggyflac", .module = ziggyflac },
+            },
+        }),
+    });
     const docs_step = b.step("docs", "Emit docs");
     const docs_install = b.addInstallDirectory(.{
-        .source_dir = ziggyflac_lib.getEmittedDocs(),
+        .source_dir = docs_obj.getEmittedDocs(),
         .install_dir = .prefix,
         .install_subdir = "share/ziggyflac/docs",
     });
