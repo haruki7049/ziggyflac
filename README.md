@@ -123,6 +123,7 @@ What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
 - **Output**: planar `i64` samples. Bit depths up to 32 are supported; the tests cover 8, 16, 24, and 32 bits per sample. `ziggyflac.stream.Decoder` returns `error.SampleOutOfRange` for a frame with a decoded sample that does not fit the frame's bit depth.
 - **Frame length**: `ziggyflac.stream.Decoder` returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum block size, and for a frame below the minimum block size (every frame of 1 to 15 samples included) that another frame follows. Only the last frame may be that short, so the error for it is returned by the call after the one that returns the short frame. `flacontainer.Stream` does not make this check.
 - **Total sample count**: unless STREAMINFO declares it as 0 (unknown), `ziggyflac.stream.Decoder` returns `error.SampleCountMismatch` for a frame that exceeds it, and at the end of a stream that holds fewer samples, such as a file cut at a frame boundary. `flacontainer.Stream` does not make this check.
+- **Frame and sample numbers**: `ziggyflac.stream.Decoder` returns `error.CodedNumberMismatch` for a frame whose coded number is not the number of frames (fixed block size) or samples (variable block size) preceding it, so missing, repeated, or reordered frames are rejected, as is a stream that starts in the middle of a longer one without renumbered frames. `flacontainer.Stream` does not make this check.
 
 ## Encoding
 
