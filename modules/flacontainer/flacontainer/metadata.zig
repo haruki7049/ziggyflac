@@ -500,20 +500,30 @@ pub const Picture = struct {
     data: []u8,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.ReadAllocError;
+    pub const ReadError = std.Io.Reader.ReadAllocError || error{
+        /// The media type, description and data lengths call for more bytes
+        /// than a metadata block can hold (RFC 9639 Section 8.8).
+        InvalidBlockLength,
+    };
 
     /// Reads a PICTURE block body from `reader`.
     /// The returned value owns `mime_type`, `description`, and `data`, and
     /// must be freed with `deinit`.
+    ///
+    /// The block length is not passed in, so the lengths are checked against
+    /// the largest length a block header can declare before any memory is
+    /// allocated for them (RFC 9639 Section 11).
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Picture {
+        // Bytes of the block body left for the three variable-length fields:
+        // the largest block, less its eight 4-byte fields.
+        var remaining: u32 = std.math.maxInt(u24) - 8 * 4;
+
         const picture_type: PictureType = @fromBackingInt(@intCast(try reader.takeInt(u32, .big)));
 
-        const mime_length = try reader.takeInt(u32, .big);
-        const mime_type = try reader.readAlloc(allocator, mime_length);
+        const mime_type = try readField(reader, allocator, &remaining);
         errdefer allocator.free(mime_type);
 
-        const description_length = try reader.takeInt(u32, .big);
-        const description = try reader.readAlloc(allocator, description_length);
+        const description = try readField(reader, allocator, &remaining);
         errdefer allocator.free(description);
 
         const width = try reader.takeInt(u32, .big);
@@ -521,8 +531,7 @@ pub const Picture = struct {
         const depth = try reader.takeInt(u32, .big);
         const colors = try reader.takeInt(u32, .big);
 
-        const data_length = try reader.takeInt(u32, .big);
-        const data = try reader.readAlloc(allocator, data_length);
+        const data = try readField(reader, allocator, &remaining);
 
         return .{
             .picture_type = picture_type,
@@ -534,6 +543,15 @@ pub const Picture = struct {
             .colors = colors,
             .data = data,
         };
+    }
+
+    /// Reads a 32-bit big-endian length and the bytes that follow it, and takes
+    /// the length off `remaining`. The caller owns the returned bytes.
+    fn readField(reader: *std.Io.Reader, allocator: std.mem.Allocator, remaining: *u32) ReadError![]u8 {
+        const length = try reader.takeInt(u32, .big);
+        if (length > remaining.*) return error.InvalidBlockLength;
+        remaining.* -= length;
+        return reader.readAlloc(allocator, length);
     }
 
     /// Frees `mime_type`, `description`, and `data`. `allocator` must be the one
@@ -791,6 +809,38 @@ test "Picture.read parses metadata and owns its buffers" {
     try std.testing.expectEqual(@as(u32, 1), picture.width);
     try std.testing.expectEqual(@as(u32, 8), picture.depth);
     try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb }, picture.data);
+}
+
+/// Expects `Picture.read` to reject `bytes` without allocating anything, for
+/// tests only.
+fn expectPictureRejected(bytes: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(bytes);
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidBlockLength, Picture.read(&reader, failing.allocator()));
+}
+
+test "Picture.read rejects a media type length that no block can hold" {
+    // The picture type and a media type length of 0xfffffff0.
+    try expectPictureRejected("\x00\x00\x00\x03" ++ "\xff\xff\xff\xf0");
+}
+
+test "Picture.read rejects a description length that no block can hold" {
+    // The picture type, an empty media type and a description length of 0xfffffff0.
+    try expectPictureRejected("\x00\x00\x00\x03" ++ "\x00\x00\x00\x00" ++ "\xff\xff\xff\xf0");
+}
+
+test "Picture.read rejects a data length that no block can hold" {
+    // Two empty strings, four zero fields and a data length of 0xfffffff0.
+    try expectPictureRejected("\x00\x00\x00\x03" ++ @as([24]u8, @splat(0)) ++ "\xff\xff\xff\xf0");
+}
+
+test "Picture.read counts every field towards the largest block" {
+    // The media type "a", an empty description, four zero fields, and a data
+    // length of 2^24-33, which fills the largest block only without the "a".
+    var reader: std.Io.Reader = .fixed("\x00\x00\x00\x03" ++ "\x00\x00\x00\x01a" ++ @as([20]u8, @splat(0)) ++ "\x00\xff\xff\xdf");
+    // Only the media type may be allocated.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.InvalidBlockLength, Picture.read(&reader, failing.allocator()));
 }
 
 test "Header.write emits the last-block flag, type, and length" {
