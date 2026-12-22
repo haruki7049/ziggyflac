@@ -1,6 +1,6 @@
 //! `ziggyflac` is the high-level layer of ziggyflac: it turns the parsed
 //! structure of a FLAC stream, as read by the `flacontainer` module, into PCM
-//! samples (`stream.decode`), and turns PCM samples into a FLAC stream
+//! samples one frame at a time (`stream.Decoder`), and turns PCM samples into a FLAC stream
 //! (`encoder.encode`). It builds on `flacontainer`, which parses and writes
 //! the raw container without interpreting the audio.
 const std = @import("std");
@@ -11,7 +11,7 @@ pub const subframe = @import("./ziggyflac/subframe.zig");
 /// Undoes interchannel decorrelation: left/side, right/side, and mid/side
 /// (RFC 9639 Section 4.2).
 pub const channel = @import("./ziggyflac/channel.zig");
-/// Decodes a whole `flacontainer.Stream` into planar PCM samples.
+/// Decodes a FLAC stream into planar PCM samples, one frame at a time.
 pub const stream = @import("./ziggyflac/stream.zig");
 /// Encodes planar PCM samples into a FLAC stream.
 pub const encoder = @import("./ziggyflac/encoder.zig");

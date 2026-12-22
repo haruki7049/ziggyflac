@@ -21,7 +21,7 @@ Add the package to your `build.zig.zon`:
 zig fetch --save git+https://github.com/haruki7049/ziggyflac
 ```
 
-Then import the modules in your `build.zig`. Import `flacontainer` as well as `ziggyflac` if your code uses its types, as the examples below do:
+Then import the modules in your `build.zig`. Import `flacontainer` as well as `ziggyflac` if your code uses its types:
 
 ```zig
 const ziggyflac_dep = b.dependency("ziggyflac", .{ .target = target, .optimize = optimize });
@@ -33,36 +33,42 @@ exe.root_module.addImport("ziggyflac", ziggyflac_dep.module("ziggyflac"));
 
 ### Decoding example
 
-Read a FLAC byte sequence with `flacontainer.Stream.read`, then decode it to planar PCM samples with `ziggyflac.stream.decode`. `Stream.read` accepts any `std.Io.Reader`; this example reads a whole file into memory and reads from that.
+`ziggyflac.stream.Decoder` decodes a FLAC stream to planar PCM samples one frame at a time, so memory use does not grow with the length of the stream. It reads from any `std.Io.Reader`; this example reads from a file.
 
 ```zig
 const std = @import("std");
-const flacontainer = @import("flacontainer");
 const ziggyflac = @import("ziggyflac");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
-    const flac_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, "input.flac", allocator, .limited(1 << 28));
-    defer allocator.free(flac_bytes);
-    var reader: std.Io.Reader = .fixed(flac_bytes);
+    var file = try std.Io.Dir.cwd().openFile(init.io, "input.flac", .{});
+    defer file.close(init.io);
+    var buffer: [4096]u8 = undefined;
+    var file_reader = file.reader(init.io, &buffer);
 
-    // Parse the marker, the metadata blocks, and every frame.
-    const stream = try flacontainer.Stream.read(&reader, allocator);
-    defer stream.deinit(allocator);
+    // Reads the marker and the metadata blocks.
+    var decoder = try ziggyflac.stream.Decoder.init(allocator, &file_reader.interface);
+    defer decoder.deinit();
 
-    // Decode to planar PCM: `decoded.samples[channel][index]`.
-    const decoded = try ziggyflac.stream.decode(allocator, stream);
-    defer decoded.deinit(allocator);
+    var sample_count: u64 = 0;
+    // Each frame holds its own planar PCM: `frame.samples[channel][index]`.
+    while (try decoder.next()) |frame| {
+        defer frame.deinit(allocator);
+        sample_count += frame.samples[0].len;
+    }
 
+    const stream_info = decoder.stream.stream_info;
     std.debug.print("{} Hz, {} channels, {} bits per sample, {} samples per channel\n", .{
-        decoded.sample_rate,
-        decoded.channels,
-        decoded.bits_per_sample,
-        decoded.samples[0].len,
+        stream_info.sample_rate,
+        stream_info.channels,
+        stream_info.bits_per_sample,
+        sample_count,
     });
 }
 ```
+
+There is no function that decodes a whole stream at once. To keep every sample, collect the frames that `next` returns.
 
 ### Encoding example
 
@@ -106,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
 
 ## Decoding
 
-What `flacontainer.Stream.read` and `ziggyflac.stream.decode` support:
+What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
 
 - **Stream**: native FLAC (`fLaC` marker). A leading ID3v2 tag is skipped if present.
 - **Metadata blocks**: STREAMINFO, APPLICATION, SEEKTABLE, VORBIS_COMMENT, CUESHEET, and PICTURE are parsed and exposed on `flacontainer.Stream`. PADDING is skipped.
@@ -138,7 +144,8 @@ Any other sample rate or bit depth is written as a reference to STREAMINFO inste
 
 ## Known limitations
 
-- Decoding holds everything in memory. `Stream.read` reads from a `std.Io.Reader` as it goes, but keeps every parsed frame until `deinit`, and `stream.decode` then builds all samples at once. There is no streaming decode and no seeking. SEEKTABLE blocks are parsed, but not used.
+- There is no seeking. SEEKTABLE blocks are parsed, but not used.
+- Every metadata block except PADDING, PICTURE included, is held in memory until `deinit`.
 - The STREAMINFO MD5 signature is not verified when decoding.
 - Ogg FLAC is not supported: only native FLAC streams are read.
 - Metadata blocks of a reserved type (RFC 9639 Section 8.1) are not skipped; they make `Stream.read` fail with `error.InvalidBlockType`.

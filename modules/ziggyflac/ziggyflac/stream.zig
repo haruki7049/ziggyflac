@@ -2,98 +2,112 @@ const std = @import("std");
 const flacontainer = @import("flacontainer");
 const subframe = @import("./subframe.zig");
 const channel = @import("./channel.zig");
+const encoder = @import("./encoder.zig");
+const testing = @import("./testing.zig");
 
-/// A fully decoded FLAC stream: the format parameters from STREAMINFO, and
-/// every channel's samples across the whole stream, in playback order.
+/// The PCM samples of one frame, as returned by `Decoder.next`.
 ///
 /// This type is owned by `ziggyflac`; it deliberately does not match any
 /// other project's PCM type (see the `ziggyflac: Decode a FLAC stream into
 /// PCM samples` issue for why that integration is deferred).
-pub const DecodedStream = struct {
-    /// Sample rate in Hz, from STREAMINFO.
-    sample_rate: u20,
-    /// Number of audio channels, from STREAMINFO.
-    channels: u4,
-    /// Bits per sample, from STREAMINFO.
-    bits_per_sample: u6,
-    /// Planar PCM samples: `samples[channel]` holds every sample of that
-    /// channel across the whole stream, in playback order. Owned by this
-    /// `DecodedStream` and freed by `deinit`.
+pub const DecodedFrame = struct {
+    /// Planar PCM samples: `samples[channel][index]` holds the frame's samples
+    /// of that channel, in playback order. Every channel has the same length,
+    /// the frame's block size. Owned by this `DecodedFrame` and freed by
+    /// `deinit`.
     samples: [][]i64,
 
-    /// Frees `samples`. `allocator` must be the one passed to `decode`.
-    pub fn deinit(self: DecodedStream, allocator: std.mem.Allocator) void {
+    /// Frees `samples`. `allocator` must be the one passed to `Decoder.init`.
+    pub fn deinit(self: DecodedFrame, allocator: std.mem.Allocator) void {
         for (self.samples) |channel_samples| allocator.free(channel_samples);
         allocator.free(self.samples);
     }
 };
 
-/// Errors returned by `decode`.
+/// Errors of turning a parsed frame into samples.
 pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
     /// A frame's channel count, after undoing its channel decorrelation,
     /// did not match STREAMINFO's declared channel count.
     ChannelCountMismatch,
 };
 
-/// Decodes every frame of `stream` - subframe prediction, wasted bits, and
-/// channel decorrelation (RFC 9639 Sections 9.2 and 4.2) - and assembles the
-/// result into a single `DecodedStream` spanning the whole stream. The
-/// whole decoded stream is held in memory.
+/// Decodes a FLAC stream one frame at a time, so that memory use does not grow
+/// with the length of the stream.
 ///
-/// The sample rate, channel count, and bit depth of the result are STREAMINFO's;
-/// the frame headers' own sample rate and bit depth are not compared with
-/// them. The STREAMINFO MD5 signature is not verified against the decoded
-/// samples. The returned value must be freed with `DecodedStream.deinit`.
-pub fn decode(allocator: std.mem.Allocator, stream: flacontainer.Stream) DecodeError!DecodedStream {
-    const channel_count = stream.stream_info.channels;
+/// The format of the samples is STREAMINFO's, found in `stream.stream_info`;
+/// the frame headers' own sample rate and bit depth are not compared with it.
+/// The STREAMINFO MD5 signature is not verified against the decoded samples.
+pub const Decoder = struct {
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    /// The metadata of the stream. Owned by this `Decoder` and freed by `deinit`.
+    stream: flacontainer.Stream,
 
-    const buffers = try allocator.alloc(std.ArrayList(i64), channel_count);
-    for (buffers) |*buffer| buffer.* = .empty;
-    errdefer {
-        for (buffers) |*buffer| buffer.deinit(allocator);
-        allocator.free(buffers);
+    /// Errors returned by `init`.
+    pub const InitError = flacontainer.Stream.ReadError;
+
+    /// Errors returned by `next`.
+    pub const NextError = flacontainer.Stream.NextFrameError || DecodeError;
+
+    /// Reads the marker and the metadata blocks from `reader` (see
+    /// `flacontainer.Stream.read`). `reader` must outlive the `Decoder`, and
+    /// must not be read by anything else while the `Decoder` is in use.
+    ///
+    /// `allocator` backs the metadata, every parsed frame, and every
+    /// `DecodedFrame`. The returned value must be freed with `deinit`.
+    pub fn init(allocator: std.mem.Allocator, reader: *std.Io.Reader) InitError!Decoder {
+        return .{
+            .allocator = allocator,
+            .reader = reader,
+            .stream = try flacontainer.Stream.read(reader, allocator),
+        };
     }
 
-    for (stream.frames) |frame| {
-        const subframe_samples = try allocator.alloc([]i64, frame.subframes.len);
-        var subframes_filled: usize = 0;
-        defer {
-            for (subframe_samples[0..subframes_filled]) |samples| allocator.free(samples);
-            allocator.free(subframe_samples);
-        }
-        for (frame.subframes) |sub| {
-            subframe_samples[subframes_filled] = try subframe.decode(allocator, sub, frame.header.block_size);
-            subframes_filled += 1;
-        }
-
-        const frame_channels = try channel.decode(allocator, frame.header.channel_assignment, subframe_samples);
-        defer {
-            for (frame_channels) |samples| allocator.free(samples);
-            allocator.free(frame_channels);
-        }
-        if (frame_channels.len != channel_count) return error.ChannelCountMismatch;
-
-        for (buffers, frame_channels) |*buffer, samples| try buffer.appendSlice(allocator, samples);
+    /// Frees the metadata. Frames returned by `next` are not freed: each one
+    /// belongs to the caller.
+    pub fn deinit(self: *Decoder) void {
+        self.stream.deinit(self.allocator);
     }
 
-    const samples = try allocator.alloc([]i64, channel_count);
-    var filled: usize = 0;
-    errdefer {
-        for (samples[0..filled]) |buffer_samples| allocator.free(buffer_samples);
-        allocator.free(samples);
+    /// Reads and decodes the next frame - subframe prediction, wasted bits,
+    /// and channel decorrelation (RFC 9639 Sections 9.2 and 4.2) - or returns
+    /// `null` at the end of the stream. A truncated frame or a CRC mismatch is
+    /// an error. After an error, no further frame can be read.
+    ///
+    /// The caller owns the returned frame and must free it with
+    /// `DecodedFrame.deinit`. The `Decoder` keeps no reference to it.
+    pub fn next(self: *Decoder) NextError!?DecodedFrame {
+        const frame = try self.stream.nextFrame(self.reader, self.allocator) orelse return null;
+        return try decodeFrame(self.allocator, frame, self.stream.stream_info.channels);
     }
-    for (buffers, 0..) |*buffer, i| {
-        samples[i] = try buffer.toOwnedSlice(allocator);
-        filled += 1;
-    }
-    allocator.free(buffers);
+};
 
-    return .{
-        .sample_rate = stream.stream_info.sample_rate,
-        .channels = channel_count,
-        .bits_per_sample = stream.stream_info.bits_per_sample,
-        .samples = samples,
-    };
+/// Turns `frame` into samples. Takes ownership of `frame`, and frees it before
+/// undoing the channel decorrelation, so that no more than the parsed frame and
+/// one set of samples, or two sets of samples, are alive at once.
+fn decodeFrame(allocator: std.mem.Allocator, frame: flacontainer.audio.Frame, channel_count: u4) DecodeError!DecodedFrame {
+    var frame_alive = true;
+    defer if (frame_alive) frame.deinit(allocator);
+
+    const subframe_samples = try allocator.alloc([]i64, frame.subframes.len);
+    var subframes_filled: usize = 0;
+    defer {
+        for (subframe_samples[0..subframes_filled]) |samples| allocator.free(samples);
+        allocator.free(subframe_samples);
+    }
+    for (frame.subframes) |sub| {
+        subframe_samples[subframes_filled] = try subframe.decode(allocator, sub, frame.header.block_size);
+        subframes_filled += 1;
+    }
+
+    const channel_assignment = frame.header.channel_assignment;
+    frame.deinit(allocator);
+    frame_alive = false;
+
+    const result: DecodedFrame = .{ .samples = try channel.decode(allocator, channel_assignment, subframe_samples) };
+    errdefer result.deinit(allocator);
+    if (result.samples.len != channel_count) return error.ChannelCountMismatch;
+    return result;
 }
 
 fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontainer.metadata.StreamInfo {
@@ -110,49 +124,22 @@ fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontai
     };
 }
 
-/// Builds a frame of CONSTANT subframes, one per channel, each repeating
-/// `values[channel]` for `block_size` samples, for tests only.
-fn testConstantFrame(
-    allocator: std.mem.Allocator,
-    channel_assignment: flacontainer.audio.ChannelAssignment,
-    block_size: u16,
-    values: []const i64,
-) !flacontainer.audio.Frame {
-    const subframes = try allocator.alloc(flacontainer.audio.Subframe, channel_assignment.channelCount());
-    for (subframes, values) |*sub, value| {
-        sub.* = .{
-            .header = .{ .subframe_type = .constant, .wasted_bits = 0 },
-            .body = .{ .constant = value },
-        };
-    }
-    return .{
-        .header = .{
-            .blocking_strategy = .fixed,
-            .block_size = block_size,
-            .sample_rate = null,
-            .channel_assignment = channel_assignment,
-            .bits_per_sample = null,
-            .coded_number = 0,
-        },
-        .subframes = subframes,
-    };
-}
-
-/// Builds a frame of VERBATIM subframes, one per channel, from `raws`, for
-/// tests only.
-fn testVerbatimFrame(
-    allocator: std.mem.Allocator,
+/// Builds a frame of VERBATIM subframes, one per channel, from `raws`, and
+/// appends it to `out`, for tests only.
+fn appendVerbatimFrame(
+    out: *std.ArrayList(u8),
     channel_assignment: flacontainer.audio.ChannelAssignment,
     raws: []const []const i64,
-) !flacontainer.audio.Frame {
-    const subframes = try allocator.alloc(flacontainer.audio.Subframe, channel_assignment.channelCount());
-    for (subframes, raws) |*sub, raw| {
+) !void {
+    const allocator = std.testing.allocator;
+    var subframes: [8]flacontainer.audio.Subframe = undefined;
+    for (subframes[0..raws.len], raws) |*sub, raw| {
         sub.* = .{
             .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 },
-            .body = .{ .verbatim = try allocator.dupe(i64, raw) },
+            .body = .{ .verbatim = @constCast(raw) },
         };
     }
-    return .{
+    const frame: flacontainer.audio.Frame = .{
         .header = .{
             .blocking_strategy = .fixed,
             .block_size = @intCast(raws[0].len),
@@ -161,82 +148,76 @@ fn testVerbatimFrame(
             .bits_per_sample = null,
             .coded_number = 0,
         },
-        .subframes = subframes,
+        .subframes = subframes[0..raws.len],
     };
+    try frame.write(allocator, out, 16);
 }
 
-test "decode assembles per-channel samples across multiple frames" {
-    const frames = [_]flacontainer.audio.Frame{
-        try testConstantFrame(std.testing.allocator, .{ .independent = 2 }, 2, &.{ 1, 10 }),
-        try testConstantFrame(std.testing.allocator, .{ .independent = 2 }, 2, &.{ 2, 20 }),
-    };
-    defer for (frames) |frame| frame.deinit(std.testing.allocator);
-
-    const stream: flacontainer.Stream = .{
-        .stream_info = testStreamInfo(2, 44_100, 16),
-        .frames = @constCast(&frames),
-    };
-
-    const decoded = try decode(std.testing.allocator, stream);
-    defer decoded.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(u20, 44_100), decoded.sample_rate);
-    try std.testing.expectEqual(@as(u4, 2), decoded.channels);
-    try std.testing.expectEqual(@as(u6, 16), decoded.bits_per_sample);
-    try std.testing.expectEqualSlices(i64, &.{ 1, 1, 2, 2 }, decoded.samples[0]);
-    try std.testing.expectEqualSlices(i64, &.{ 10, 10, 20, 20 }, decoded.samples[1]);
+/// The bytes of a 16-bit stream of `channels` channels up to its first frame,
+/// for tests only.
+fn testStreamStart(channels: u4) !std.ArrayList(u8) {
+    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer buffer.deinit();
+    try flacontainer.writeMarker(&buffer.writer);
+    try (flacontainer.metadata.Header{
+        .is_last = true,
+        .block_type = .stream_info,
+        .length = flacontainer.metadata.StreamInfo.body_length,
+    }).write(&buffer.writer);
+    try testStreamInfo(channels, 8_000, 16).write(&buffer.writer);
+    return buffer.toArrayList();
 }
 
-test "decode undoes a frame's channel decorrelation" {
-    var left = [_]i64{ 10, 20 };
-    var side = [_]i64{ 3, 5 };
-    const frames = [_]flacontainer.audio.Frame{
-        try testVerbatimFrame(std.testing.allocator, .left_side, &.{ &left, &side }),
-    };
-    defer for (frames) |frame| frame.deinit(std.testing.allocator);
+test "Decoder returns one frame at a time" {
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 1, 1 }, &.{ 10, 10 } });
+    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 2, 2 }, &.{ 20, 20 } });
 
-    const stream: flacontainer.Stream = .{
-        .stream_info = testStreamInfo(2, 8_000, 16),
-        .frames = @constCast(&frames),
-    };
+    var reader: std.Io.Reader = .fixed(bytes.items);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
 
-    const decoded = try decode(std.testing.allocator, stream);
+    for ([_][2]i64{ .{ 1, 10 }, .{ 2, 20 } }) |values| {
+        const frame = (try decoder.next()).?;
+        defer frame.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 2), frame.samples.len);
+        try std.testing.expectEqualSlices(i64, &.{ values[0], values[0] }, frame.samples[0]);
+        try std.testing.expectEqualSlices(i64, &.{ values[1], values[1] }, frame.samples[1]);
+    }
+    try std.testing.expectEqual(null, try decoder.next());
+}
+
+test "Decoder undoes a frame's channel decorrelation" {
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } });
+
+    const decoded = try testing.collect(std.testing.allocator, bytes.items);
     defer decoded.deinit(std.testing.allocator);
 
     try std.testing.expectEqualSlices(i64, &.{ 10, 20 }, decoded.samples[0]);
     try std.testing.expectEqualSlices(i64, &.{ 7, 15 }, decoded.samples[1]);
 }
 
-test "decode rejects a frame whose channel count differs from STREAMINFO" {
-    const frames = [_]flacontainer.audio.Frame{
-        try testConstantFrame(std.testing.allocator, .{ .independent = 1 }, 1, &.{5}),
-    };
-    defer for (frames) |frame| frame.deinit(std.testing.allocator);
+test "Decoder rejects a frame whose channel count differs from STREAMINFO" {
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{5}});
 
-    const stream: flacontainer.Stream = .{
-        .stream_info = testStreamInfo(2, 8_000, 16),
-        .frames = @constCast(&frames),
-    };
-
-    try std.testing.expectError(error.ChannelCountMismatch, decode(std.testing.allocator, stream));
+    try std.testing.expectError(error.ChannelCountMismatch, testing.collect(std.testing.allocator, bytes.items));
 }
 
-test "decode calls channel.decode per frame, not once for the whole stream" {
-    // Frame 0 is independent; frame 1 is left_side. If decode assumed a
+test "Decoder undoes the decorrelation frame by frame, not once for the whole stream" {
+    // Frame 0 is independent; frame 1 is left_side. If the decoder assumed a
     // single stream-wide channel assignment (e.g. read from the first frame
     // only), it would misinterpret frame 1's samples.
-    const frames = [_]flacontainer.audio.Frame{
-        try testConstantFrame(std.testing.allocator, .{ .independent = 2 }, 2, &.{ 5, -5 }),
-        try testVerbatimFrame(std.testing.allocator, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } }),
-    };
-    defer for (frames) |frame| frame.deinit(std.testing.allocator);
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 5, 5 }, &.{ -5, -5 } });
+    try appendVerbatimFrame(&bytes, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } });
 
-    const stream: flacontainer.Stream = .{
-        .stream_info = testStreamInfo(2, 8_000, 16),
-        .frames = @constCast(&frames),
-    };
-
-    const decoded = try decode(std.testing.allocator, stream);
+    const decoded = try testing.collect(std.testing.allocator, bytes.items);
     defer decoded.deinit(std.testing.allocator);
 
     try std.testing.expectEqualSlices(i64, &.{ 5, 5, 10, 20 }, decoded.samples[0]);
@@ -245,8 +226,8 @@ test "decode calls channel.decode per frame, not once for the whole stream" {
 
 /// Reads `bytes` as interleaved little-endian `SampleType`-wide PCM and
 /// splits it into `channel_count` planar `i64` sample arrays, for comparing
-/// against `DecodedStream.samples` in tests. Owned by the caller and freed
-/// the same way as `DecodedStream.samples`.
+/// against `testing.Collected.samples` in tests. Owned by the caller and freed
+/// the same way as `testing.Collected.samples`.
 fn readReferencePcm(comptime SampleType: type, allocator: std.mem.Allocator, bytes: []const u8, channel_count: usize) ![][]i64 {
     const bytes_per_sample = @divExact(@typeInfo(SampleType).int.bits, 8);
     const sample_count = bytes.len / (channel_count * bytes_per_sample);
@@ -271,18 +252,14 @@ fn readReferencePcm(comptime SampleType: type, allocator: std.mem.Allocator, byt
     return channels;
 }
 
-test "decode reconstructs a real mono FLAC file's PCM samples" {
+test "Decoder reconstructs a real mono FLAC file's PCM samples" {
     // 100 samples, 8 kHz, mono, 16-bit sine wave, from reference libFLAC
     // 1.5.0 (same fixture as flacontainer's "tiny.flac" test); tiny.pcm is
     // its reference PCM output, decoded independently via sox.
     const flac_bytes = @embedFile("../testdata/tiny.flac");
     const pcm_bytes = @embedFile("../testdata/tiny.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -294,7 +271,7 @@ test "decode reconstructs a real mono FLAC file's PCM samples" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file spanning multiple frames, including FIXED, VERBATIM, and wasted bits" {
+test "Decoder reconstructs a real FLAC file spanning multiple frames, including FIXED, VERBATIM, and wasted bits" {
     // The exact same 100-sample sine wave as "tiny.flac", but encoded with a
     // 32-sample blocksize so it spans 4 frames instead of 1: three 32-sample
     // FIXED-order-4 frames and a final 4-sample VERBATIM frame with
@@ -304,13 +281,12 @@ test "decode reconstructs a real FLAC file spanning multiple frames, including F
     const flac_bytes = @embedFile("../testdata/multiframe.flac");
     const pcm_bytes = @embedFile("../testdata/tiny.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expect(container_stream.frames.len > 1);
+    try std.testing.expect(parsed.items.len > 1);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -322,27 +298,26 @@ test "decode reconstructs a real FLAC file spanning multiple frames, including F
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file's silence via a real CONSTANT subframe" {
+test "Decoder reconstructs a real FLAC file's silence via a real CONSTANT subframe" {
     // 50 samples of digital silence, 8 kHz, mono, 16-bit, from reference
     // libFLAC 1.5.0 (same fixture as flacontainer's "silence.flac" test).
     // The reference is trivially all zeros, so no separate PCM fixture is
     // needed.
     const flac_bytes = @embedFile("../testdata/silence.flac");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(flacontainer.audio.SubframeType.constant, container_stream.frames[0].subframes[0].header.subframe_type);
+    try std.testing.expectEqual(flacontainer.audio.SubframeType.constant, parsed.items[0].subframes[0].header.subframe_type);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = @as([50]i64, @splat(0));
     try std.testing.expectEqualSlices(i64, &expected, decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file using left_side channel assignment" {
+test "Decoder reconstructs a real FLAC file using left_side channel assignment" {
     // 50 samples, 8 kHz, 2 channels, 16-bit: a mono tone duplicated into both
     // channels, encoded by SoX 14.4.2. Identical channels reliably make SoX's
     // FLAC writer pick left_side (confirmed by inspecting the parsed frame
@@ -353,13 +328,12 @@ test "decode reconstructs a real FLAC file using left_side channel assignment" {
     const flac_bytes = @embedFile("../testdata/leftside.flac");
     const pcm_bytes = @embedFile("../testdata/leftside.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.left_side, container_stream.frames[0].header.channel_assignment);
+    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.left_side, parsed.items[0].header.channel_assignment);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 2);
@@ -372,7 +346,7 @@ test "decode reconstructs a real FLAC file using left_side channel assignment" {
     try std.testing.expectEqualSlices(i64, expected[1], decoded.samples[1]);
 }
 
-test "decode reconstructs a real FLAC file using right_side channel assignment" {
+test "Decoder reconstructs a real FLAC file using right_side channel assignment" {
     // 50 samples, 8 kHz, 2 channels, 16-bit: the same tone on both channels,
     // one inverted in phase, encoded by SoX 14.4.2. Inverted-phase channels
     // reliably make SoX's FLAC writer pick right_side (confirmed by
@@ -380,13 +354,12 @@ test "decode reconstructs a real FLAC file using right_side channel assignment" 
     const flac_bytes = @embedFile("../testdata/rightside.flac");
     const pcm_bytes = @embedFile("../testdata/rightside.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.right_side, container_stream.frames[0].header.channel_assignment);
+    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.right_side, parsed.items[0].header.channel_assignment);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 2);
@@ -399,7 +372,7 @@ test "decode reconstructs a real FLAC file using right_side channel assignment" 
     try std.testing.expectEqualSlices(i64, expected[1], decoded.samples[1]);
 }
 
-test "decode reconstructs a real FLAC file using mid_side channel assignment" {
+test "Decoder reconstructs a real FLAC file using mid_side channel assignment" {
     // 400 samples, 8 kHz, 2 channels, 16-bit: two tones (300 Hz, 700 Hz) each
     // mixed into both channels at a roughly 2:1 ratio (so neither channel is
     // simply a scaled or phase-shifted copy of the other, unlike the
@@ -413,13 +386,12 @@ test "decode reconstructs a real FLAC file using mid_side channel assignment" {
     const flac_bytes = @embedFile("../testdata/midside.flac");
     const pcm_bytes = @embedFile("../testdata/midside.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.mid_side, container_stream.frames[0].header.channel_assignment);
+    try std.testing.expectEqual(flacontainer.audio.ChannelAssignment.mid_side, parsed.items[0].header.channel_assignment);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 2);
@@ -432,7 +404,7 @@ test "decode reconstructs a real FLAC file using mid_side channel assignment" {
     try std.testing.expectEqualSlices(i64, expected[1], decoded.samples[1]);
 }
 
-test "decode reconstructs a real stereo FLAC file's PCM samples, undoing channel decorrelation" {
+test "Decoder reconstructs a real stereo FLAC file's PCM samples, undoing channel decorrelation" {
     // 100 samples, 8 kHz, 2 channels, 16-bit, two different sine tones, from
     // reference libFLAC 1.5.0 (same fixture as flacontainer's "stereo.flac"
     // test); stereo.pcm is its reference PCM output, decoded independently
@@ -440,11 +412,7 @@ test "decode reconstructs a real stereo FLAC file's PCM samples, undoing channel
     const flac_bytes = @embedFile("../testdata/stereo.flac");
     const pcm_bytes = @embedFile("../testdata/stereo.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 2);
@@ -457,18 +425,14 @@ test "decode reconstructs a real stereo FLAC file's PCM samples, undoing channel
     try std.testing.expectEqualSlices(i64, expected[1], decoded.samples[1]);
 }
 
-test "decode reconstructs an 8-bit FLAC file's PCM samples" {
+test "Decoder reconstructs an 8-bit FLAC file's PCM samples" {
     // 50 samples, 8 kHz, mono, 8-bit sine wave, encoded by SoX 14.4.2 (a
     // different encoder than the other fixtures, and libFLAC's smallest
     // supported bit depth).
     const flac_bytes = @embedFile("../testdata/bitdepth8.flac");
     const pcm_bytes = @embedFile("../testdata/bitdepth8.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i8, std.testing.allocator, pcm_bytes, 1);
@@ -481,16 +445,12 @@ test "decode reconstructs an 8-bit FLAC file's PCM samples" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a 24-bit FLAC file's PCM samples" {
+test "Decoder reconstructs a 24-bit FLAC file's PCM samples" {
     // 50 samples, 8 kHz, mono, 24-bit sine wave, encoded by SoX 14.4.2.
     const flac_bytes = @embedFile("../testdata/bitdepth24.flac");
     const pcm_bytes = @embedFile("../testdata/bitdepth24.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i24, std.testing.allocator, pcm_bytes, 1);
@@ -503,7 +463,7 @@ test "decode reconstructs a 24-bit FLAC file's PCM samples" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a 32-bit FLAC file's PCM samples" {
+test "Decoder reconstructs a 32-bit FLAC file's PCM samples" {
     // 50 samples, 8 kHz, mono, 32-bit sine wave. SoX cannot write FLAC above
     // 24-bit, so this was generated as raw signed 32-bit little-endian PCM
     // and encoded with the reference libFLAC 1.5.0 encoder's
@@ -522,11 +482,7 @@ test "decode reconstructs a 32-bit FLAC file's PCM samples" {
     const flac_bytes = @embedFile("../testdata/bitdepth32.flac");
     const pcm_bytes = @embedFile("../testdata/bitdepth32.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i32, std.testing.allocator, pcm_bytes, 1);
@@ -539,7 +495,7 @@ test "decode reconstructs a 32-bit FLAC file's PCM samples" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a FLAC file with a block size requiring the 16-bit escape code" {
+test "Decoder reconstructs a FLAC file with a block size requiring the 16-bit escape code" {
     // 1000 samples, 8 kHz, mono, 16-bit, encoded as a single 1000-sample
     // frame via the reference flac 1.5.0 encoder's `--blocksize=1000` (run ad
     // hoc via `nix run nixpkgs#flac --`, not added as a project dependency).
@@ -554,13 +510,12 @@ test "decode reconstructs a FLAC file with a block size requiring the 16-bit esc
     const flac_bytes = @embedFile("../testdata/largeblocksize.flac");
     const pcm_bytes = @embedFile("../testdata/largeblocksize.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(u16, 1000), container_stream.frames[0].header.block_size);
+    try std.testing.expectEqual(@as(u16, 1000), parsed.items[0].header.block_size);
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -572,18 +527,14 @@ test "decode reconstructs a FLAC file with a block size requiring the 16-bit esc
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a 4-channel independent FLAC file's PCM samples" {
+test "Decoder reconstructs a 4-channel independent FLAC file's PCM samples" {
     // 50 samples, 8 kHz, 4 independent channels (each a different sine
     // tone), encoded by SoX 14.4.2. Independent channel assignment was
     // previously only exercised with 1-2 channels.
     const flac_bytes = @embedFile("../testdata/multichannel.flac");
     const pcm_bytes = @embedFile("../testdata/multichannel.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 4);
@@ -598,7 +549,7 @@ test "decode reconstructs a 4-channel independent FLAC file's PCM samples" {
     }
 }
 
-test "decode reconstructs an 8-channel independent FLAC file's PCM samples" {
+test "Decoder reconstructs an 8-channel independent FLAC file's PCM samples" {
     // 50 samples, 8 kHz, 8 independent channels (each a different sine
     // tone), encoded by SoX 14.4.2. 8 is the format's maximum channel count
     // (ChannelAssignment.independent's count is a u4); channel.decode's
@@ -607,11 +558,7 @@ test "decode reconstructs an 8-channel independent FLAC file's PCM samples" {
     const flac_bytes = @embedFile("../testdata/channels8.flac");
     const pcm_bytes = @embedFile("../testdata/channels8.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 8);
@@ -626,18 +573,14 @@ test "decode reconstructs an 8-channel independent FLAC file's PCM samples" {
     }
 }
 
-test "decode reconstructs a 44.1 kHz FLAC file's PCM samples" {
+test "Decoder reconstructs a 44.1 kHz FLAC file's PCM samples" {
     // 200 samples, 44.1 kHz, mono, 16-bit sine wave, encoded by SoX 14.4.2.
     // Every other fixture uses 8 kHz; this exercises a different STREAMINFO
     // sample rate.
     const flac_bytes = @embedFile("../testdata/samplerate44100.flac");
     const pcm_bytes = @embedFile("../testdata/samplerate44100.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -650,7 +593,7 @@ test "decode reconstructs a 44.1 kHz FLAC file's PCM samples" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file with samples clipped to the exact 16-bit boundaries" {
+test "Decoder reconstructs a real FLAC file with samples clipped to the exact 16-bit boundaries" {
     // 50 samples, 8 kHz, mono, 16-bit: a sine wave heavily overdriven (+20 dB)
     // so it repeatedly hard-clips to exactly i16's minimum (-32768) and
     // maximum (32767), encoded by SoX 14.4.2. Every other sine-wave fixture's
@@ -659,11 +602,7 @@ test "decode reconstructs a real FLAC file with samples clipped to the exact 16-
     const flac_bytes = @embedFile("../testdata/clipping.flac");
     const pcm_bytes = @embedFile("../testdata/clipping.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
-
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -677,7 +616,7 @@ test "decode reconstructs a real FLAC file with samples clipped to the exact 16-
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file exercising FIXED orders 0 through 3" {
+test "Decoder reconstructs a real FLAC file exercising FIXED orders 0 through 3" {
     // 200 samples, 8 kHz, mono, 16-bit, four 50-sample frames each chosen to
     // make a specific FIXED order optimal: white noise (order 0), a sawtooth
     // (order 1), a 100 Hz sine (order 2), and a 300 Hz sine (order 3),
@@ -692,19 +631,18 @@ test "decode reconstructs a real FLAC file exercising FIXED orders 0 through 3" 
     const flac_bytes = @embedFile("../testdata/fixedorders.flac");
     const pcm_bytes = @embedFile("../testdata/fixedorders.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 4), container_stream.frames.len);
-    for (container_stream.frames, 0..) |frame, order| {
+    try std.testing.expectEqual(@as(usize, 4), parsed.items.len);
+    for (parsed.items, 0..) |frame, order| {
         try std.testing.expectEqual(
             flacontainer.audio.SubframeType{ .fixed = @intCast(order) },
             frame.subframes[0].header.subframe_type,
         );
     }
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -716,7 +654,7 @@ test "decode reconstructs a real FLAC file exercising FIXED orders 0 through 3" 
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file using a non-default LPC order" {
+test "Decoder reconstructs a real FLAC file using a non-default LPC order" {
     // 50 samples, 8 kHz, mono, 16-bit, 440 Hz sine, encoded with the
     // reference flac 1.5.0 encoder's `-l 2 -e` (max LPC order 2, exhaustive
     // model search). Every other real-encoder fixture that uses LPC
@@ -726,16 +664,15 @@ test "decode reconstructs a real FLAC file using a non-default LPC order" {
     const flac_bytes = @embedFile("../testdata/lpcorder2.flac");
     const pcm_bytes = @embedFile("../testdata/lpcorder2.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(
         flacontainer.audio.SubframeType{ .lpc = 2 },
-        container_stream.frames[0].subframes[0].header.subframe_type,
+        parsed.items[0].subframes[0].header.subframe_type,
     );
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -747,7 +684,7 @@ test "decode reconstructs a real FLAC file using a non-default LPC order" {
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
 }
 
-test "decode reconstructs a real FLAC file using a higher non-default LPC order" {
+test "Decoder reconstructs a real FLAC file using a higher non-default LPC order" {
     // 100 samples, 8 kHz, mono, 16-bit, four summed sine tones (300, 700,
     // 1100, 1900 Hz), encoded with the reference flac 1.5.0 encoder's
     // `-l 6 -e` (max LPC order 6, exhaustive model search). The richer
@@ -756,16 +693,15 @@ test "decode reconstructs a real FLAC file using a higher non-default LPC order"
     const flac_bytes = @embedFile("../testdata/lpcorder6.flac");
     const pcm_bytes = @embedFile("../testdata/lpcorder6.pcm");
 
-    var reader: std.Io.Reader = .fixed(flac_bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
-    defer container_stream.deinit(std.testing.allocator);
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(
         flacontainer.audio.SubframeType{ .lpc = 6 },
-        container_stream.frames[0].subframes[0].header.subframe_type,
+        parsed.items[0].subframes[0].header.subframe_type,
     );
 
-    const decoded = try decode(std.testing.allocator, container_stream);
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
     defer decoded.deinit(std.testing.allocator);
 
     const expected = try readReferencePcm(i16, std.testing.allocator, pcm_bytes, 1);
@@ -775,4 +711,73 @@ test "decode reconstructs a real FLAC file using a higher non-default LPC order"
     }
 
     try std.testing.expectEqualSlices(i64, expected[0], decoded.samples[0]);
+}
+
+/// Encodes a long stream of noise, decodes it to the end with `Decoder`, and
+/// expects the peak of live bytes to stay within one parsed frame and its
+/// decoded samples.
+fn expectBoundedDecoding(
+    comptime channel_count: u4,
+    bits_per_sample: u6,
+    block_size: u16,
+    subframe_mode: encoder.SubframeMode,
+) !void {
+    const allocator = std.testing.allocator;
+    const frame_count = 32;
+    const length = @as(usize, block_size) * frame_count;
+    const limit = @as(i64, 1) << @intCast(bits_per_sample - 1);
+
+    var prng: std.Random.DefaultPrng = .init(0x123);
+    const noise = try allocator.alloc(i64, length * channel_count);
+    defer allocator.free(noise);
+    for (noise) |*sample| sample.* = prng.random().intRangeAtMost(i64, -limit, limit - 1);
+    var samples: [channel_count][]const i64 = undefined;
+    for (&samples, 0..) |*channel_samples, i| channel_samples.* = noise[i * length ..][0..length];
+
+    var encoded: std.Io.Writer.Allocating = .init(allocator);
+    defer encoded.deinit();
+    try encoder.encode(allocator, &encoded.writer, &samples, .{
+        .sample_rate = 44_100,
+        .bits_per_sample = bits_per_sample,
+        .block_size = block_size,
+        .subframe_mode = subframe_mode,
+        .stream_info_mode = .complete,
+    });
+
+    // One parsed frame (its subframes, each holding at most one `i64` per
+    // sample) and its decoded samples (one `i64` slice per channel).
+    const channel_bytes = @as(usize, block_size) * @sizeOf(i64);
+    const parsed_frame = channel_count * (@sizeOf(flacontainer.audio.Subframe) + channel_bytes);
+    const decoded_frame = channel_count * (@sizeOf([]i64) + channel_bytes);
+    const bound = parsed_frame + decoded_frame;
+
+    var peak: testing.PeakAllocator = .{ .child = allocator };
+    var reader: std.Io.Reader = .fixed(encoded.written());
+    var decoder = try Decoder.init(peak.allocator(), &reader);
+    defer decoder.deinit();
+
+    var decoded_length: usize = 0;
+    while (try decoder.next()) |frame| {
+        defer frame.deinit(peak.allocator());
+        for (samples, frame.samples) |expected, actual| {
+            try std.testing.expectEqualSlices(i64, expected[decoded_length..][0..actual.len], actual);
+        }
+        decoded_length += frame.samples[0].len;
+    }
+    try std.testing.expectEqual(length, decoded_length);
+
+    std.testing.expect(peak.peak <= bound) catch |err| {
+        std.debug.print("peak of {} bytes exceeds the bound of {} bytes\n", .{ peak.peak, bound });
+        return err;
+    };
+}
+
+test "Decoder never holds more than one parsed frame and its decoded samples" {
+    for ([_]encoder.SubframeMode{ .verbatim, .fixed0 }) |mode| {
+        try expectBoundedDecoding(1, 16, 4096, mode);
+        try expectBoundedDecoding(2, 16, 4096, mode);
+        try expectBoundedDecoding(8, 24, 4096, mode);
+        try expectBoundedDecoding(2, 32, 4096, mode);
+        try expectBoundedDecoding(2, 16, 192, mode);
+    }
 }
