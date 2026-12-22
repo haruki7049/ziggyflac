@@ -163,7 +163,8 @@ pub const BitReader = struct {
 
     /// Reads a unary code: the number of 0 bits before the terminating 1 bit.
     /// Skips whole runs of zero bits within a byte via `@clz` instead of
-    /// checking one bit at a time.
+    /// checking one bit at a time. The count saturates at `maxInt(u32)`, which
+    /// every caller rejects as out of range.
     pub fn readUnary(self: *BitReader) Error!u32 {
         var count: u32 = 0;
         while (true) {
@@ -177,14 +178,14 @@ pub const BitReader = struct {
 
             if (active == 0) {
                 // No terminating 1 bit in the unconsumed part of this byte.
-                count += window_width;
+                count +|= window_width;
                 self.bits_remaining = 0;
                 continue;
             }
 
             const leading_in_byte = @clz(active);
             const zeros_in_window: u4 = leading_in_byte - (8 - window_width);
-            count += zeros_in_window;
+            count +|= zeros_in_window;
             self.bits_remaining -= zeros_in_window + 1; // also consume the terminating 1 bit
             return count;
         }
@@ -377,6 +378,9 @@ pub const Residual = struct {
         /// The predictor order is not smaller than
         /// `block_size >> partition_order` (RFC 9639 Section 9.2.7).
         InvalidPredictorOrder,
+        /// A Rice-coded value is outside the range every residual must fall
+        /// in (RFC 9639 Section 9.2.7.3).
+        ResidualOutOfRange,
     };
 
     /// Errors returned by `write`.
@@ -503,11 +507,15 @@ fn readEscapedValue(bits: *BitReader, raw_bits: u7) BitReader.Error!i32 {
 
 /// Reads one Rice-coded residual value with parameter `k`: a unary quotient
 /// followed by a `k`-bit remainder, folded into a signed integer
-/// (RFC 9639 Section 9.2.7).
-fn readRiceValue(bits: *BitReader, k: u7) BitReader.Error!i32 {
+/// (RFC 9639 Section 9.2.7). A value that does not fit the residual range is
+/// `error.ResidualOutOfRange` (Section 9.2.7.3).
+fn readRiceValue(bits: *BitReader, k: u7) (BitReader.Error || error{ResidualOutOfRange})!i32 {
     const quotient = try bits.readUnary();
     const remainder = try bits.readBits(k);
     const folded = (@as(u64, quotient) << @intCast(k)) | remainder;
+    // `maxInt(u32)` unfolds to -2^31, which is excluded along with anything
+    // beyond 32 bits.
+    if (folded >= std.math.maxInt(u32)) return error.ResidualOutOfRange;
     return if (folded & 1 == 0)
         @intCast(folded >> 1)
     else
@@ -1707,6 +1715,15 @@ test "Subframe.read rejects a block size not evenly divisible by the partition c
     try expectSubframeError(error.InvalidPartitionOrder, &.{ 0x10, 0x04, 0x30, 0xc0 }, 8, 5);
     // Partition order 2 in a 6-sample block: four partitions of one sample each.
     try expectSubframeError(error.InvalidPartitionOrder, &.{ 0x10, 0x08, 0x21, 0x08, 0x40 }, 8, 6);
+}
+
+test "Subframe.read rejects a residual outside the 32-bit range" {
+    // FIXED order 0, 5-bit parameters, partition order 0, Rice parameter 30,
+    // then unary quotient 4: the folded residual 4 << 30 exceeds 32 bits.
+    try expectSubframeError(error.ResidualOutOfRange, &.{ 0x10, 0x43, 0xc1, 0, 0, 0, 0 }, 8, 1);
+    // Quotient 3 and an all-ones remainder fold to 2^32 - 1, the most negative
+    // 32-bit value, which RFC 9639 Section 9.2.7.3 excludes.
+    try expectSubframeError(error.ResidualOutOfRange, &.{ 0x10, 0x43, 0xc3, 0xff, 0xff, 0xff, 0xfc }, 8, 1);
 }
 
 test "Subframe.read rejects the forbidden LPC coefficient precision code" {
