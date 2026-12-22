@@ -89,8 +89,8 @@ fn skipLeadingId3v2Tag(reader: *std.Io.Reader) std.Io.Reader.Error!void {
 /// PADDING blocks (Section 8.3) are skipped and not kept. The audio frames are
 /// not kept either: `nextFrame` reads them one at a time.
 pub const Stream = struct {
-    /// The STREAMINFO block (RFC 9639 Section 8.2). If the stream has more
-    /// than one, the last one read is kept.
+    /// The STREAMINFO block (RFC 9639 Section 8.2), of which a stream has
+    /// exactly one.
     stream_info: metadata.StreamInfo,
     /// Every APPLICATION block, in stream order (RFC 9639 permits zero or
     /// more). Owned by this `Stream` and freed by `deinit`. Defaults to
@@ -127,6 +127,12 @@ pub const Stream = struct {
             /// made once the last metadata block has been read: a STREAMINFO
             /// block that does not come first is not rejected.
             MissingStreamInfo,
+            /// A second STREAMINFO block appeared (RFC 9639 Section 8.2
+            /// permits only one).
+            DuplicateStreamInfo,
+            /// The length in a metadata block header does not match the body
+            /// of the block (RFC 9639 Section 8.1).
+            InvalidBlockLength,
             /// A second SEEKTABLE block appeared (RFC 9639 permits at most one).
             DuplicateSeekTable,
             /// A second VORBIS_COMMENT block appeared (RFC 9639 permits at most one).
@@ -170,7 +176,11 @@ pub const Stream = struct {
             is_last = header.is_last;
 
             switch (header.block_type) {
-                .stream_info => stream_info = try metadata.StreamInfo.read(reader),
+                .stream_info => {
+                    if (stream_info != null) return error.DuplicateStreamInfo;
+                    if (header.length != metadata.StreamInfo.body_length) return error.InvalidBlockLength;
+                    stream_info = try metadata.StreamInfo.read(reader);
+                },
                 .padding => try metadata.Padding.skip(reader, header.length),
                 .application => try applications.append(allocator, try metadata.Application.read(reader, allocator, header.length)),
                 .seek_table => {
@@ -179,13 +189,13 @@ pub const Stream = struct {
                 },
                 .vorbis_comment => {
                     if (vorbis_comment != null) return error.DuplicateVorbisComment;
-                    vorbis_comment = try metadata.VorbisComment.read(reader, allocator);
+                    vorbis_comment = try readSizedBlock(metadata.VorbisComment, reader, allocator, header.length);
                 },
                 .cue_sheet => {
                     if (cue_sheet != null) return error.DuplicateCueSheet;
-                    cue_sheet = try metadata.CueSheet.read(reader, allocator);
+                    cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length);
                 },
-                .picture => try pictures.append(allocator, try metadata.Picture.read(reader, allocator)),
+                .picture => try pictures.append(allocator, try readSizedBlock(metadata.Picture, reader, allocator, header.length)),
             }
 
             if (stream_info == null and is_last) return error.MissingStreamInfo;
@@ -241,6 +251,31 @@ pub const Stream = struct {
         allocator.free(self.pictures);
     }
 };
+
+/// Reads a metadata block body of `length` bytes from `reader` with
+/// `Block.read`, for the block types whose `read` does not take the length.
+/// Returns `error.InvalidBlockLength` if the body does not take up exactly
+/// `length` bytes (RFC 9639 Section 8.1), and `error.EndOfStream` if `reader`
+/// ends inside the block.
+fn readSizedBlock(
+    comptime Block: type,
+    reader: *std.Io.Reader,
+    allocator: std.mem.Allocator,
+    length: u24,
+) (Block.ReadError || error{InvalidBlockLength})!Block {
+    // The buffer has to hold the largest field a block reads in one piece:
+    // the 128-byte media catalog number of CUESHEET.
+    var buffer: [128]u8 = undefined;
+    var limited = reader.limited(.limited(length), &buffer);
+    const block = Block.read(&limited.interface, allocator) catch |err| switch (err) {
+        // Either the body asks for more than `length`, or `reader` ended.
+        error.EndOfStream => return if (limited.remaining == .nothing) error.InvalidBlockLength else error.EndOfStream,
+        else => |e| return e,
+    };
+    errdefer block.deinit(allocator);
+    if (limited.remaining != .nothing or limited.interface.bufferedLen() != 0) return error.InvalidBlockLength;
+    return block;
+}
 
 /// The frames `readTestFrames` read, for tests only.
 const TestFrames = struct {
@@ -327,6 +362,83 @@ test "readMarker rejects a stream that only looks like it might have an ID3v2 ta
     // either, and isn't long enough to even hold a full ID3v2 header.
     var reader: std.Io.Reader = .fixed("ID3!");
     try std.testing.expectError(error.EndOfStream, readMarker(&reader));
+}
+
+/// A metadata block whose header declares `length` bytes, which does not have
+/// to be the length of `body`, for tests only.
+fn testBlock(
+    comptime is_last: bool,
+    comptime block_type: metadata.BlockHeader,
+    comptime length: u8,
+    comptime body: []const u8,
+) []const u8 {
+    const flag: u8 = if (is_last) 0x80 else 0;
+    return &([_]u8{ flag | @backingInt(block_type), 0, 0, length } ++ body[0..body.len].*);
+}
+
+/// A STREAMINFO body: 44100 Hz, 2 channels, 16 bits per sample, for tests only.
+const test_stream_info_body = [_]u8{ 0x10, 0x00, 0x10, 0x00 } ++ @as([6]u8, @splat(0)) ++
+    [_]u8{ 0x0a, 0xc4, 0x42, 0xf0 } ++ @as([20]u8, @splat(0));
+
+/// The marker and a STREAMINFO block that other blocks follow, for tests only.
+const test_stream_start = "fLaC" ++ [_]u8{ 0x00, 0x00, 0x00, 0x22 } ++ test_stream_info_body;
+
+/// Expects `Stream.read` to fail with `expected` on `bytes`, for tests only.
+fn expectReadError(expected: Stream.ReadError, bytes: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(bytes);
+    try std.testing.expectError(expected, Stream.read(&reader, std.testing.allocator));
+}
+
+test "Stream.read rejects a STREAMINFO block whose length is not 34" {
+    const short = comptime "fLaC" ++ testBlock(true, .stream_info, 0, &test_stream_info_body);
+    try expectReadError(error.InvalidBlockLength, short);
+    const long = comptime "fLaC" ++ testBlock(true, .stream_info, 35, &(test_stream_info_body ++ [_]u8{0}));
+    try expectReadError(error.InvalidBlockLength, long);
+}
+
+test "Stream.read rejects a second STREAMINFO block" {
+    const bytes = comptime test_stream_start ++ testBlock(true, .stream_info, 34, &test_stream_info_body);
+    try expectReadError(error.DuplicateStreamInfo, bytes);
+}
+
+test "Stream.read rejects a SEEKTABLE block that is not a whole number of seek points" {
+    const bytes = comptime test_stream_start ++ testBlock(true, .seek_table, 19, &@as([19]u8, @splat(0)));
+    try expectReadError(error.InvalidBlockLength, bytes);
+}
+
+test "Stream.read rejects a block whose length does not match its body" {
+    // Vendor string "test" and no comments.
+    const vorbis_comment = [_]u8{ 4, 0, 0, 0, 't', 'e', 's', 't', 0, 0, 0, 0 };
+    // A blank media catalog number, lead-in and flags, and no tracks.
+    const cue_sheet: [396]u8 = @splat(0);
+    // Picture type, two empty strings, four zero fields, and no data.
+    const picture: [32]u8 = @splat(0);
+
+    // A length of 0, although the body follows.
+    const empty = comptime test_stream_start ++ testBlock(true, .vorbis_comment, 0, &vorbis_comment);
+    try expectReadError(error.InvalidBlockLength, empty);
+
+    // One byte less than the body takes.
+    const short_vorbis = comptime test_stream_start ++ testBlock(true, .vorbis_comment, 11, &vorbis_comment);
+    try expectReadError(error.InvalidBlockLength, short_vorbis);
+    const short_picture = comptime test_stream_start ++ testBlock(true, .picture, 31, &picture);
+    try expectReadError(error.InvalidBlockLength, short_picture);
+
+    // One byte more than the body takes.
+    const long_vorbis = comptime test_stream_start ++ testBlock(true, .vorbis_comment, 13, &(vorbis_comment ++ [_]u8{0}));
+    try expectReadError(error.InvalidBlockLength, long_vorbis);
+    const long_picture = comptime test_stream_start ++ testBlock(true, .picture, 33, &(picture ++ [_]u8{0}));
+    try expectReadError(error.InvalidBlockLength, long_picture);
+
+    // A CUESHEET without tracks takes 396 bytes, more than `testBlock` can
+    // declare, so this one declares less.
+    const short_cue_sheet = comptime test_stream_start ++ testBlock(true, .cue_sheet, 255, &cue_sheet);
+    try expectReadError(error.InvalidBlockLength, short_cue_sheet);
+}
+
+test "Stream.read reports a stream that ends inside a block as EndOfStream" {
+    const bytes = comptime test_stream_start ++ testBlock(true, .vorbis_comment, 12, &[_]u8{ 4, 0, 0, 0, 't', 'e' });
+    try expectReadError(error.EndOfStream, bytes);
 }
 
 test "Stream.read parses a small sample FLAC stream end-to-end" {

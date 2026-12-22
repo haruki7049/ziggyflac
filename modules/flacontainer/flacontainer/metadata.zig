@@ -226,11 +226,15 @@ pub const SeekTable = struct {
     pub const point_size: u24 = 18;
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error;
+    pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
+        /// `length` is not a whole number of seek points.
+        InvalidBlockLength,
+    };
 
     /// Reads a SEEKTABLE block body of `length` bytes from `reader`.
     /// The returned value owns `points` and must be freed with `deinit`.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator, length: u24) ReadError!SeekTable {
+        if (length % point_size != 0) return error.InvalidBlockLength;
         const count = length / point_size;
         const points = try allocator.alloc(SeekPoint, count);
         errdefer allocator.free(points);
