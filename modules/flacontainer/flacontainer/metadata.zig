@@ -177,11 +177,15 @@ pub const Application = struct {
     data: []u8,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.ReadAllocError;
+    pub const ReadError = std.Io.Reader.ReadAllocError || error{
+        /// The block is too short to hold the 4-byte application ID.
+        InvalidBlockLength,
+    };
 
     /// Reads an APPLICATION block body of `length` bytes from `reader`.
     /// The returned value owns `data` and must be freed with `deinit`.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator, length: u24) ReadError!Application {
+        if (length < 4) return error.InvalidBlockLength;
         const id = (try reader.takeArray(4)).*;
         const data = try reader.readAlloc(allocator, length - 4);
         return .{ .id = id, .data = data };
@@ -577,6 +581,11 @@ test "Application.read parses the id and owns the data" {
 
     try std.testing.expectEqualStrings("abcd", &app.id);
     try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x02, 0x03 }, app.data);
+}
+
+test "Application.read rejects a block shorter than the application ID" {
+    var reader: std.Io.Reader = .fixed(&.{ 'a', 'b', 'c', 'd' });
+    try std.testing.expectError(error.InvalidBlockLength, Application.read(&reader, std.testing.allocator, 3));
 }
 
 test "SeekTable.read parses seek points" {
