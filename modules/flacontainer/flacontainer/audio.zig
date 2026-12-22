@@ -553,7 +553,9 @@ pub const SubframeBody = union(enum) {
     },
 
     /// Errors returned by `read`.
-    pub const ReadError = BitReader.Error || std.mem.Allocator.Error || Residual.ReadError;
+    pub const ReadError = BitReader.Error || std.mem.Allocator.Error || Residual.ReadError || error{
+        InvalidQlpPrecision,
+    };
 
     /// Reads a subframe body of the given `subframe_type` for a channel with
     /// the given `sample_width` (its bits-per-sample, already adjusted for
@@ -587,7 +589,11 @@ pub const SubframeBody = union(enum) {
                 const warmup = try readWarmupSamples(bits, allocator, order, sample_width);
                 errdefer allocator.free(warmup);
 
-                const qlp_precision: u5 = @intCast(try bits.readBits(4) + 1);
+                // The code holds the precision minus one, and 0b1111 is
+                // forbidden (RFC 9639 Section 9.2.6).
+                const precision_code = try bits.readBits(4);
+                if (precision_code == 0b1111) return error.InvalidQlpPrecision;
+                const qlp_precision: u5 = @intCast(precision_code + 1);
                 const qlp_shift: i6 = @intCast(try bits.readSignedBits(5));
 
                 const coefficients = try allocator.alloc(i64, order);
@@ -1718,6 +1724,13 @@ test "Subframe.read rejects a residual outside the 32-bit range" {
     // Quotient 3 and an all-ones remainder fold to 2^32 - 1, the most negative
     // 32-bit value, which RFC 9639 Section 9.2.7.3 excludes.
     try expectSubframeError(error.ResidualOutOfRange, &.{ 0x10, 0x43, 0xc3, 0xff, 0xff, 0xff, 0xfc }, 8, 1);
+}
+
+test "Subframe.read rejects the forbidden LPC coefficient precision code" {
+    // LPC order 1 with one warmup sample, precision code 0b1111, shift 0, a
+    // 16-bit zero coefficient, and a residual of three zeros, so the rest of
+    // the subframe is well formed.
+    try expectSubframeError(error.InvalidQlpPrecision, &.{ 0x40, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x1c }, 8, 4);
 }
 
 test "Subframe.read rejects wasted bits that leave no bits per sample" {

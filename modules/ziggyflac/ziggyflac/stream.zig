@@ -37,17 +37,25 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// The format of the samples is STREAMINFO's, found in `stream.stream_info`;
 /// the frame headers' own sample rate and bit depth are not compared with it.
 /// The STREAMINFO MD5 signature is not verified against the decoded samples.
+/// The total sample count is compared with them, unless it is 0 (unknown).
 pub const Decoder = struct {
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
     /// The metadata of the stream. Owned by this `Decoder` and freed by `deinit`.
     stream: flacontainer.Stream,
+    /// The number of interchannel samples of the frames decoded so far.
+    samples_decoded: u64 = 0,
 
     /// Errors returned by `init`.
     pub const InitError = flacontainer.Stream.ReadError;
 
     /// Errors returned by `next`.
-    pub const NextError = flacontainer.Stream.NextFrameError || DecodeError;
+    pub const NextError = flacontainer.Stream.NextFrameError || DecodeError || error{
+        /// The frames did not hold the number of interchannel samples that
+        /// STREAMINFO declares (RFC 9639 Section 8.2), for example because
+        /// the stream was cut at a frame boundary.
+        SampleCountMismatch,
+    };
 
     /// Reads the marker and the metadata blocks from `reader` (see
     /// `flacontainer.Stream.read`). `reader` must outlive the `Decoder`, and
@@ -74,11 +82,23 @@ pub const Decoder = struct {
     /// `null` at the end of the stream. A truncated frame or a CRC mismatch is
     /// an error. After an error, no further frame can be read.
     ///
+    /// Unless STREAMINFO's total sample count is 0 (unknown), returns
+    /// `error.SampleCountMismatch` for a frame that exceeds that count, and at
+    /// the end of a stream that holds fewer samples.
+    ///
     /// The caller owns the returned frame and must free it with
     /// `DecodedFrame.deinit`. The `Decoder` keeps no reference to it.
     pub fn next(self: *Decoder) NextError!?DecodedFrame {
-        const frame = try self.stream.nextFrame(self.reader, self.allocator) orelse return null;
-        return try decodeFrame(self.allocator, frame, self.stream.stream_info.channels);
+        const total_samples = self.stream.stream_info.total_samples;
+        const frame = try self.stream.nextFrame(self.reader, self.allocator) orelse {
+            if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
+            return null;
+        };
+        const decoded = try decodeFrame(self.allocator, frame, self.stream.stream_info.channels);
+        errdefer decoded.deinit(self.allocator);
+        self.samples_decoded += decoded.samples[0].len;
+        if (total_samples != 0 and self.samples_decoded > total_samples) return error.SampleCountMismatch;
+        return decoded;
     }
 };
 
@@ -156,6 +176,12 @@ fn appendVerbatimFrame(
 /// The bytes of a 16-bit stream of `channels` channels up to its first frame,
 /// for tests only.
 fn testStreamStart(channels: u4) !std.ArrayList(u8) {
+    return testStreamStartWithTotal(channels, 0);
+}
+
+/// Like `testStreamStart`, with STREAMINFO declaring `total_samples`, for
+/// tests only.
+fn testStreamStartWithTotal(channels: u4, total_samples: u36) !std.ArrayList(u8) {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer buffer.deinit();
     try flacontainer.writeMarker(&buffer.writer);
@@ -164,7 +190,9 @@ fn testStreamStart(channels: u4) !std.ArrayList(u8) {
         .block_type = .stream_info,
         .length = flacontainer.metadata.StreamInfo.body_length,
     }).write(&buffer.writer);
-    try testStreamInfo(channels, 8_000, 16).write(&buffer.writer);
+    var stream_info = testStreamInfo(channels, 8_000, 16);
+    stream_info.total_samples = total_samples;
+    try stream_info.write(&buffer.writer);
     return buffer.toArrayList();
 }
 
@@ -186,6 +214,49 @@ test "Decoder returns one frame at a time" {
         try std.testing.expectEqualSlices(i64, &.{ values[1], values[1] }, frame.samples[1]);
     }
     try std.testing.expectEqual(null, try decoder.next());
+}
+
+test "Decoder rejects a stream that ends with fewer samples than STREAMINFO declares" {
+    var bytes = try testStreamStartWithTotal(1, 4);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 1, 2 }});
+
+    var reader: std.Io.Reader = .fixed(bytes.items);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    const frame = (try decoder.next()).?;
+    frame.deinit(std.testing.allocator);
+    try std.testing.expectError(error.SampleCountMismatch, decoder.next());
+}
+
+test "Decoder rejects a frame that exceeds STREAMINFO's total sample count" {
+    var bytes = try testStreamStartWithTotal(1, 3);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 1, 2 }});
+    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 3, 4 }});
+
+    var reader: std.Io.Reader = .fixed(bytes.items);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    const frame = (try decoder.next()).?;
+    frame.deinit(std.testing.allocator);
+    try std.testing.expectError(error.SampleCountMismatch, decoder.next());
+}
+
+test "Decoder rejects a real FLAC file cut at a frame boundary" {
+    const bytes = @embedFile("../testdata/multiframe.flac");
+    var reader: std.Io.Reader = .fixed(bytes);
+    const container_stream = try flacontainer.Stream.read(&reader, std.testing.allocator);
+    defer container_stream.deinit(std.testing.allocator);
+    // Skip to the end of the third frame: 96 of the 100 samples.
+    for (0..3) |_| {
+        const frame = (try container_stream.nextFrame(&reader, std.testing.allocator)).?;
+        frame.deinit(std.testing.allocator);
+    }
+
+    try std.testing.expectError(error.SampleCountMismatch, testing.collect(std.testing.allocator, bytes[0..reader.seek]));
 }
 
 test "Decoder undoes a frame's channel decorrelation" {

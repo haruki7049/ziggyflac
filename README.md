@@ -120,6 +120,7 @@ What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
 - **Subframes**: CONSTANT, VERBATIM, FIXED (orders 0 to 4), and LPC (orders 1 to 32), including wasted bits.
 - **Channels**: independent (1 to 8 channels), left/side, right/side, and mid/side. Decorrelation is undone, so the result is always one array per channel.
 - **Output**: planar `i64` samples. Bit depths up to 32 are supported; the tests cover 8, 16, 24, and 32 bits per sample.
+- **Total sample count**: unless STREAMINFO declares it as 0 (unknown), `ziggyflac.stream.Decoder` returns `error.SampleCountMismatch` for a frame that exceeds it, and at the end of a stream that holds fewer samples, such as a file cut at a frame boundary. `flacontainer.Stream` does not make this check.
 
 ## Encoding
 
