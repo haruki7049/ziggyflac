@@ -475,7 +475,11 @@ fn foldResidualValue(value: i32) error{ResidualOutOfRange}!u64 {
 /// Reads one residual value stored as a raw `raw_bits`-wide signed integer
 /// (the escape code for a partition whose Rice parameter equals the maximum
 /// representable value, RFC 9639 Section 9.2.7).
+///
+/// A `raw_bits` of 0 stores no bits at all and means that every sample in the
+/// partition is 0 (RFC 9639 Section 9.2.7.1).
 fn readEscapedValue(bits: *BitReader, raw_bits: u7) BitReader.Error!i32 {
+    if (raw_bits == 0) return 0;
     return @intCast(try bits.readSignedBits(raw_bits));
 }
 
@@ -1340,6 +1344,27 @@ test "Subframe.read applies wasted bits to the effective sample width" {
     try std.testing.expectEqual(@as(u6, 1), subframe.header.wasted_bits);
     // 7-bit effective width reads 0b0101000 = 40.
     try std.testing.expectEqual(@as(i64, 40), subframe.body.constant);
+}
+
+test "Subframe.read parses an escaped residual partition with a raw width of 0" {
+    // header: 0 (pad) 001000 (fixed, order 0) 0 (no wasted bits) = 0x10
+    // residual: 00 (4-bit parameters), 0001 (partition order 1)
+    // partition 0: 1111 (escape), 00000 (raw width 0), no sample bits
+    // partition 1: 0000 (Rice parameter 0), "01" (-1), "001" (1)
+    var source = RecordingByteSource{
+        .reader = &blk: {
+            var r: std.Io.Reader = .fixed(&.{ 0x10, 0x07, 0xc0, 0x09 });
+            break :blk r;
+        },
+        .allocator = std.testing.allocator,
+    };
+    defer source.deinit();
+    var bits = BitReader{ .source = &source };
+
+    const subframe = try Subframe.read(&bits, std.testing.allocator, 16, 4);
+    defer subframe.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualSlices(i32, &.{ 0, 0, -1, 1 }, subframe.body.fixed.residual.values);
 }
 
 test "Frame.read parses a small fixed-order frame and verifies both CRCs" {
