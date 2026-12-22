@@ -316,6 +316,9 @@ pub const SubframeHeader = struct {
     pub const ReadError = BitReader.Error || error{
         ReservedBit,
         ReservedSubframeType,
+        /// The wasted bits count does not fit in `wasted_bits`, so it leaves
+        /// no bits per sample at any bit depth (RFC 9639 Section 9.2.2).
+        InvalidWastedBits,
     };
 
     /// Reads a subframe header (RFC 9639 Section 9.2.1) from `bits`: the
@@ -325,7 +328,10 @@ pub const SubframeHeader = struct {
         if (try bits.readBit() != 0) return error.ReservedBit;
         const subframe_type = try SubframeType.decode(@intCast(try bits.readBits(6)));
         var wasted_bits: u6 = 0;
-        if (try bits.readBit() == 1) wasted_bits = @intCast(try bits.readUnary() + 1);
+        if (try bits.readBit() == 1) {
+            const count = @as(u64, try bits.readUnary()) + 1;
+            wasted_bits = std.math.cast(u6, count) orelse return error.InvalidWastedBits;
+        }
         return .{ .subframe_type = subframe_type, .wasted_bits = wasted_bits };
     }
 
@@ -365,6 +371,9 @@ pub const Residual = struct {
     /// Errors returned by `read`.
     pub const ReadError = BitReader.Error || std.mem.Allocator.Error || error{
         ReservedResidualCodingMethod,
+        /// The predictor order is larger than the block size, or than the
+        /// number of samples in the first partition (RFC 9639 Section 9.2.7).
+        InvalidPredictorOrder,
     };
 
     /// Errors returned by `write`.
@@ -421,12 +430,14 @@ pub const Residual = struct {
 
         const partition_order: u5 = @intCast(try bits.readBits(4));
         const partition_count = @as(usize, 1) << partition_order;
+        const shift: u4 = @intCast(partition_order);
+        // The warmup samples are taken out of the first partition.
+        if (predictor_order > block_size >> shift) return error.InvalidPredictorOrder;
 
         const values = try allocator.alloc(i32, sample_count);
         errdefer allocator.free(values);
 
         var filled: usize = 0;
-        const shift: u4 = @intCast(partition_order);
         var partition: usize = 0;
         while (partition < partition_count) : (partition += 1) {
             const partition_samples: u16 = if (partition == 0)
@@ -549,6 +560,7 @@ pub const SubframeBody = union(enum) {
                 break :blk .{ .verbatim = samples };
             },
             .fixed => |order| blk: {
+                if (order > block_size) return error.InvalidPredictorOrder;
                 const warmup = try readWarmupSamples(bits, allocator, order, sample_width);
                 errdefer allocator.free(warmup);
 
@@ -556,6 +568,7 @@ pub const SubframeBody = union(enum) {
                 break :blk .{ .fixed = .{ .warmup = warmup, .residual = residual } };
             },
             .lpc => |order| blk: {
+                if (order > block_size) return error.InvalidPredictorOrder;
                 const warmup = try readWarmupSamples(bits, allocator, order, sample_width);
                 errdefer allocator.free(warmup);
 
@@ -655,6 +668,7 @@ pub const Subframe = struct {
     /// must be freed with `deinit`.
     pub fn read(bits: *BitReader, allocator: std.mem.Allocator, sample_width: u7, block_size: u16) ReadError!Subframe {
         const header = try SubframeHeader.read(bits);
+        if (header.wasted_bits >= sample_width) return error.InvalidWastedBits;
         const effective_width = sample_width - header.wasted_bits;
         const body = try SubframeBody.read(bits, allocator, header.subframe_type, effective_width, block_size);
         return .{ .header = header, .body = body };
@@ -718,6 +732,9 @@ pub const FrameHeader = struct {
         InvalidSyncCode,
         ReservedBit,
         ReservedBlockSize,
+        /// The uncommon block size is 65536, which does not fit the 16-bit
+        /// block sizes of STREAMINFO (RFC 9639 Sections 8.2 and 9.1.6).
+        InvalidBlockSize,
         ReservedSampleRate,
         ReservedChannelAssignment,
         ReservedSampleSize,
@@ -795,7 +812,8 @@ pub const FrameHeader = struct {
             7 => blk: {
                 const high = try source.takeByte();
                 const low = try source.takeByte();
-                break :blk (@as(u16, high) << 8 | low) + 1;
+                const size_minus_one = @as(u16, high) << 8 | low;
+                break :blk std.math.add(u16, size_minus_one, 1) catch return error.InvalidBlockSize;
             },
             8...15 => @as(u16, 256) << @as(u4, @intCast(block_size_code - 8)),
         };
@@ -1207,6 +1225,12 @@ test "FrameHeader.read rejects a reserved block size code" {
     const crc = HeaderCrc.hash(&header_bytes);
     var reader: std.Io.Reader = .fixed(&(header_bytes ++ [_]u8{crc}));
     try std.testing.expectError(error.ReservedBlockSize, FrameHeader.read(&reader, std.testing.allocator));
+}
+
+test "FrameHeader.read rejects a block size of 65536" {
+    // Block size code 7 with the 16-bit value 0xffff, which codes 65536.
+    var reader: std.Io.Reader = .fixed(&.{ 0xff, 0xf8, 0x79, 0x18, 0x00, 0xff, 0xff });
+    try std.testing.expectError(error.InvalidBlockSize, FrameHeader.read(&reader, std.testing.allocator));
 }
 
 test "FrameHeader.read rejects a CRC mismatch" {
@@ -1631,6 +1655,35 @@ test "SubframeHeader.write rejects predictor orders outside the format" {
     try std.testing.expectError(error.InvalidPredictorOrder, (SubframeHeader{ .subframe_type = .{ .fixed = 5 }, .wasted_bits = 0 }).write(&writer));
     try std.testing.expectError(error.InvalidPredictorOrder, (SubframeHeader{ .subframe_type = .{ .lpc = 0 }, .wasted_bits = 0 }).write(&writer));
     try std.testing.expectError(error.InvalidPredictorOrder, (SubframeHeader{ .subframe_type = .{ .lpc = 33 }, .wasted_bits = 0 }).write(&writer));
+}
+
+/// Expects `Subframe.read` to reject `bytes` with `expected`.
+fn expectSubframeError(expected: anyerror, bytes: []const u8, sample_width: u7, block_size: u16) !void {
+    var reader: std.Io.Reader = .fixed(bytes);
+    var source = RecordingByteSource{ .reader = &reader, .allocator = std.testing.allocator };
+    defer source.deinit();
+    var bits = BitReader{ .source = &source };
+
+    try std.testing.expectError(expected, Subframe.read(&bits, std.testing.allocator, sample_width, block_size));
+}
+
+test "Subframe.read rejects a predictor order larger than the block size" {
+    // FIXED order 4 and LPC order 3, in a block of 2 samples.
+    try expectSubframeError(error.InvalidPredictorOrder, &.{0x18}, 8, 2);
+    try expectSubframeError(error.InvalidPredictorOrder, &.{0x44}, 8, 2);
+}
+
+test "Subframe.read rejects a predictor order larger than the first residual partition" {
+    // FIXED order 2 with two warmup samples, then partition order 2: each of
+    // the 4 partitions of a 4-sample block holds 1 sample.
+    try expectSubframeError(error.InvalidPredictorOrder, &.{ 0x14, 0x00, 0x00, 0b0000_1000 }, 8, 4);
+}
+
+test "Subframe.read rejects wasted bits that leave no bits per sample" {
+    // CONSTANT with 8 wasted bits in an 8-bit subframe.
+    try expectSubframeError(error.InvalidWastedBits, &.{ 0x01, 0x01 }, 8, 4);
+    // A wasted bits count too large for `SubframeHeader.wasted_bits`.
+    try expectSubframeError(error.InvalidWastedBits, &.{ 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 }, 8, 4);
 }
 
 test "Residual.write codes folded values with a Rice parameter, matching hand-assembled bits" {
