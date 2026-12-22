@@ -1,0 +1,45 @@
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  pages: write
+  contents: read
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+      - name: Setup Ziglang
+        uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.17.1
+      - name: Generate docs
+        run: |
+          zig build docs
+      - name: Setup Pages
+        uses: actions/configure-pages@v6.0.0
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5.0.1
+        with:
+          path: zig-out/share/ziggyflac/docs/
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5.0.1
