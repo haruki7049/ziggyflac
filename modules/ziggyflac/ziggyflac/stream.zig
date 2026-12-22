@@ -42,6 +42,7 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// Each frame's samples must fit that frame's own bit depth.
 /// The STREAMINFO MD5 signature is not verified against the decoded samples.
 /// The total sample count is compared with them, unless it is 0 (unknown).
+/// Every frame's coded number must match its position in the stream.
 pub const Decoder = struct {
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -49,6 +50,8 @@ pub const Decoder = struct {
     stream: flacontainer.Stream,
     /// The number of interchannel samples of the frames decoded so far.
     samples_decoded: u64 = 0,
+    /// The number of frames decoded so far.
+    frames_decoded: u64 = 0,
 
     /// Errors returned by `init`.
     pub const InitError = flacontainer.Stream.ReadError;
@@ -59,6 +62,11 @@ pub const Decoder = struct {
         /// STREAMINFO declares (RFC 9639 Section 8.2), for example because
         /// the stream was cut at a frame boundary.
         SampleCountMismatch,
+        /// A frame's coded number is not the number of frames (fixed block
+        /// size) or interchannel samples (variable block size) preceding it
+        /// (RFC 9639 Section 9.1.5), for example because frames are missing,
+        /// repeated, or out of order.
+        CodedNumberMismatch,
     };
 
     /// Reads the marker and the metadata blocks from `reader` (see
@@ -89,6 +97,12 @@ pub const Decoder = struct {
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
     /// outside the signed range of the frame's bit depth.
     ///
+    /// Returns `error.CodedNumberMismatch` for a frame whose coded number is
+    /// not the number of frames (fixed block size) or interchannel samples
+    /// (variable block size) preceding it, counted from the first frame of
+    /// `reader`. A stream that starts in the middle of a longer one without
+    /// renumbered frames is therefore rejected.
+    ///
     /// Unless STREAMINFO's total sample count is 0 (unknown), returns
     /// `error.SampleCountMismatch` for a frame that exceeds that count, and at
     /// the end of a stream that holds fewer samples.
@@ -101,8 +115,17 @@ pub const Decoder = struct {
             if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
             return null;
         };
+        const expected_number = switch (frame.header.blocking_strategy) {
+            .fixed => self.frames_decoded,
+            .variable => self.samples_decoded,
+        };
+        if (frame.header.coded_number != expected_number) {
+            frame.deinit(self.allocator);
+            return error.CodedNumberMismatch;
+        }
         const decoded = try decodeFrame(self.allocator, frame, self.stream.stream_info);
         errdefer decoded.deinit(self.allocator);
+        self.frames_decoded += 1;
         self.samples_decoded += decoded.samples[0].len;
         if (total_samples != 0 and self.samples_decoded > total_samples) return error.SampleCountMismatch;
         return decoded;
@@ -173,9 +196,21 @@ fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontai
 }
 
 /// Builds a frame of VERBATIM subframes, one per channel, from `raws`, and
-/// appends it to `out`, for tests only.
+/// appends it to `out` as the first frame of a stream, for tests only.
 fn appendVerbatimFrame(
     out: *std.ArrayList(u8),
+    channel_assignment: flacontainer.audio.ChannelAssignment,
+    raws: []const []const i64,
+) !void {
+    try appendNumberedFrame(out, .fixed, 0, channel_assignment, raws);
+}
+
+/// Like `appendVerbatimFrame`, with the frame's blocking strategy and coded
+/// number, for tests only.
+fn appendNumberedFrame(
+    out: *std.ArrayList(u8),
+    blocking_strategy: flacontainer.audio.BlockingStrategy,
+    coded_number: u36,
     channel_assignment: flacontainer.audio.ChannelAssignment,
     raws: []const []const i64,
 ) !void {
@@ -189,12 +224,12 @@ fn appendVerbatimFrame(
     }
     const frame: flacontainer.audio.Frame = .{
         .header = .{
-            .blocking_strategy = .fixed,
+            .blocking_strategy = blocking_strategy,
             .block_size = @intCast(raws[0].len),
             .sample_rate = null,
             .channel_assignment = channel_assignment,
             .bits_per_sample = null,
-            .coded_number = 0,
+            .coded_number = coded_number,
         },
         .subframes = subframes[0..raws.len],
     };
@@ -228,7 +263,7 @@ test "Decoder returns one frame at a time" {
     var bytes = try testStreamStart(2);
     defer bytes.deinit(std.testing.allocator);
     try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 1, 1 }, &.{ 10, 10 } });
-    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 2, 2 }, &.{ 20, 20 } });
+    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 2 }, &.{ &.{ 2, 2 }, &.{ 20, 20 } });
 
     var reader: std.Io.Reader = .fixed(bytes.items);
     var decoder = try Decoder.init(std.testing.allocator, &reader);
@@ -262,7 +297,7 @@ test "Decoder rejects a frame that exceeds STREAMINFO's total sample count" {
     var bytes = try testStreamStartWithTotal(1, 3);
     defer bytes.deinit(std.testing.allocator);
     try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 1, 2 }});
-    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 3, 4 }});
+    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 1 }, &.{&.{ 3, 4 }});
 
     var reader: std.Io.Reader = .fixed(bytes.items);
     var decoder = try Decoder.init(std.testing.allocator, &reader);
@@ -271,6 +306,57 @@ test "Decoder rejects a frame that exceeds STREAMINFO's total sample count" {
     const frame = (try decoder.next()).?;
     frame.deinit(std.testing.allocator);
     try std.testing.expectError(error.SampleCountMismatch, decoder.next());
+}
+
+test "Decoder rejects a frame number that does not follow the previous one" {
+    const block: [16]i64 = @splat(1);
+    // A gap, a repeated number, and a step back.
+    const cases = [_][3]u36{ .{ 0, 2, 3 }, .{ 0, 0, 1 }, .{ 0, 1, 0 } };
+    for (cases) |numbers| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        for (numbers) |number| {
+            try appendNumberedFrame(&bytes, .fixed, number, .{ .independent = 1 }, &.{&block});
+        }
+
+        try std.testing.expectError(error.CodedNumberMismatch, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder rejects a stream whose first frame is not number 0" {
+    const block: [16]i64 = @splat(1);
+    for ([_]flacontainer.audio.BlockingStrategy{ .fixed, .variable }) |blocking_strategy| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        try appendNumberedFrame(&bytes, blocking_strategy, 1, .{ .independent = 1 }, &.{&block});
+
+        try std.testing.expectError(error.CodedNumberMismatch, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder accepts variable block size frames numbered by sample" {
+    const first: [16]i64 = @splat(1);
+    const second: [32]i64 = @splat(2);
+    var bytes = try testStreamStart(1);
+    defer bytes.deinit(std.testing.allocator);
+    try appendNumberedFrame(&bytes, .variable, 0, .{ .independent = 1 }, &.{&first});
+    try appendNumberedFrame(&bytes, .variable, 16, .{ .independent = 1 }, &.{&second});
+    try appendNumberedFrame(&bytes, .variable, 48, .{ .independent = 1 }, &.{&.{3}});
+
+    const decoded = try testing.collect(std.testing.allocator, bytes.items);
+    defer decoded.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualSlices(i64, &(first ++ second ++ [_]i64{3}), decoded.samples[0]);
+}
+
+test "Decoder rejects a variable block size frame numbered by frame" {
+    const block: [16]i64 = @splat(1);
+    var bytes = try testStreamStart(1);
+    defer bytes.deinit(std.testing.allocator);
+    try appendNumberedFrame(&bytes, .variable, 0, .{ .independent = 1 }, &.{&block});
+    try appendNumberedFrame(&bytes, .variable, 1, .{ .independent = 1 }, &.{&block});
+
+    try std.testing.expectError(error.CodedNumberMismatch, testing.collect(std.testing.allocator, bytes.items));
 }
 
 test "Decoder rejects a real FLAC file cut at a frame boundary" {
@@ -314,7 +400,7 @@ test "Decoder undoes the decorrelation frame by frame, not once for the whole st
     var bytes = try testStreamStart(2);
     defer bytes.deinit(std.testing.allocator);
     try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 5, 5 }, &.{ -5, -5 } });
-    try appendVerbatimFrame(&bytes, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } });
+    try appendNumberedFrame(&bytes, .fixed, 1, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } });
 
     const decoded = try testing.collect(std.testing.allocator, bytes.items);
     defer decoded.deinit(std.testing.allocator);
