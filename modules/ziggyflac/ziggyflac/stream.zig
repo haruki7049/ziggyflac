@@ -29,6 +29,9 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
     /// A frame's channel count, after undoing its channel decorrelation,
     /// did not match STREAMINFO's declared channel count.
     ChannelCountMismatch,
+    /// A decoded sample does not fit the frame's bit depth, which makes the
+    /// frame invalid (RFC 9639 Section 5).
+    SampleOutOfRange,
 };
 
 /// Decodes a FLAC stream one frame at a time, so that memory use does not grow
@@ -36,6 +39,7 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 ///
 /// The format of the samples is STREAMINFO's, found in `stream.stream_info`;
 /// the frame headers' own sample rate and bit depth are not compared with it.
+/// Each frame's samples must fit that frame's own bit depth.
 /// The STREAMINFO MD5 signature is not verified against the decoded samples.
 /// The total sample count is compared with them, unless it is 0 (unknown).
 pub const Decoder = struct {
@@ -82,6 +86,9 @@ pub const Decoder = struct {
     /// `null` at the end of the stream. A truncated frame or a CRC mismatch is
     /// an error. After an error, no further frame can be read.
     ///
+    /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
+    /// outside the signed range of the frame's bit depth.
+    ///
     /// Unless STREAMINFO's total sample count is 0 (unknown), returns
     /// `error.SampleCountMismatch` for a frame that exceeds that count, and at
     /// the end of a stream that holds fewer samples.
@@ -94,7 +101,7 @@ pub const Decoder = struct {
             if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
             return null;
         };
-        const decoded = try decodeFrame(self.allocator, frame, self.stream.stream_info.channels);
+        const decoded = try decodeFrame(self.allocator, frame, self.stream.stream_info);
         errdefer decoded.deinit(self.allocator);
         self.samples_decoded += decoded.samples[0].len;
         if (total_samples != 0 and self.samples_decoded > total_samples) return error.SampleCountMismatch;
@@ -105,7 +112,11 @@ pub const Decoder = struct {
 /// Turns `frame` into samples. Takes ownership of `frame`, and frees it before
 /// undoing the channel decorrelation, so that no more than the parsed frame and
 /// one set of samples, or two sets of samples, are alive at once.
-fn decodeFrame(allocator: std.mem.Allocator, frame: flacontainer.audio.Frame, channel_count: u4) DecodeError!DecodedFrame {
+fn decodeFrame(
+    allocator: std.mem.Allocator,
+    frame: flacontainer.audio.Frame,
+    stream_info: flacontainer.metadata.StreamInfo,
+) DecodeError!DecodedFrame {
     var frame_alive = true;
     defer if (frame_alive) frame.deinit(allocator);
 
@@ -121,13 +132,30 @@ fn decodeFrame(allocator: std.mem.Allocator, frame: flacontainer.audio.Frame, ch
     }
 
     const channel_assignment = frame.header.channel_assignment;
+    const bits_per_sample = frame.header.bits_per_sample orelse stream_info.bits_per_sample;
     frame.deinit(allocator);
     frame_alive = false;
 
     const result: DecodedFrame = .{ .samples = try channel.decode(allocator, channel_assignment, subframe_samples) };
     errdefer result.deinit(allocator);
-    if (result.samples.len != channel_count) return error.ChannelCountMismatch;
+    if (result.samples.len != stream_info.channels) return error.ChannelCountMismatch;
+    try verifySampleRange(result.samples, bits_per_sample);
     return result;
+}
+
+/// Checks that every sample is in the signed range of `bits_per_sample` bits.
+///
+/// Checking the restored channels also covers the subframes: a side or mid
+/// sample that does not fit its subframe cannot restore two channels that both
+/// fit, and the wasted-bits shift has already been undone.
+fn verifySampleRange(channels: []const []const i64, bits_per_sample: u6) error{SampleOutOfRange}!void {
+    const max = (@as(i64, 1) << (bits_per_sample - 1)) - 1;
+    const min = -max - 1;
+    for (channels) |samples| {
+        for (samples) |sample| {
+            if (sample < min or sample > max) return error.SampleOutOfRange;
+        }
+    }
 }
 
 fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontainer.metadata.StreamInfo {
@@ -293,6 +321,110 @@ test "Decoder undoes the decorrelation frame by frame, not once for the whole st
 
     try std.testing.expectEqualSlices(i64, &.{ 5, 5, 10, 20 }, decoded.samples[0]);
     try std.testing.expectEqualSlices(i64, &.{ -5, -5, 7, 15 }, decoded.samples[1]);
+}
+
+/// Like `appendVerbatimFrame`, with one FIXED order 2 subframe per element of
+/// `warmups`, each followed by zero residuals, for tests only.
+fn appendFixedFrame(
+    out: *std.ArrayList(u8),
+    wasted_bits: u6,
+    warmups: []const [2]i64,
+) !void {
+    const allocator = std.testing.allocator;
+    var residual = [_]i32{ 0, 0 };
+    var warmup_buffers: [8][2]i64 = undefined;
+    var subframes: [8]flacontainer.audio.Subframe = undefined;
+    for (subframes[0..warmups.len], warmup_buffers[0..warmups.len], warmups) |*sub, *buffer, warmup| {
+        buffer.* = warmup;
+        sub.* = .{
+            .header = .{ .subframe_type = .{ .fixed = 2 }, .wasted_bits = wasted_bits },
+            .body = .{ .fixed = .{ .warmup = buffer, .residual = .{ .values = &residual, .rice_parameter = 0 } } },
+        };
+    }
+    const frame: flacontainer.audio.Frame = .{
+        .header = .{
+            .blocking_strategy = .fixed,
+            .block_size = 4,
+            .sample_rate = null,
+            .channel_assignment = .{ .independent = @intCast(warmups.len) },
+            .bits_per_sample = null,
+            .coded_number = 0,
+        },
+        .subframes = subframes[0..warmups.len],
+    };
+    try frame.write(allocator, out, 16);
+}
+
+test "Decoder rejects a predicted sample that exceeds the bit depth" {
+    // The order 2 predictor extrapolates the warmup samples to twice the step.
+    const cases = [_]struct { wasted_bits: u6, warmup: [2]i64 }{
+        .{ .wasted_bits = 0, .warmup = .{ 0, 32767 } },
+        .{ .wasted_bits = 0, .warmup = .{ 0, -32768 } },
+        // The samples fit before the wasted bits are added back, not after.
+        .{ .wasted_bits = 2, .warmup = .{ 0, 8191 } },
+    };
+    for (cases) |case| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        try appendFixedFrame(&bytes, case.wasted_bits, &.{case.warmup});
+
+        try std.testing.expectError(error.SampleOutOfRange, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder rejects a decorrelated sample that exceeds the bit depth" {
+    // Every subframe sample fits its subframe, the restored left or right
+    // channel does not.
+    const cases = [_]struct { assignment: flacontainer.audio.ChannelAssignment, first: i64, second: i64 }{
+        .{ .assignment = .left_side, .first = 32767, .second = -1 },
+        .{ .assignment = .right_side, .first = 1, .second = 32767 },
+        .{ .assignment = .mid_side, .first = 32767, .second = 2 },
+    };
+    for (cases) |case| {
+        var bytes = try testStreamStart(2);
+        defer bytes.deinit(std.testing.allocator);
+        try appendVerbatimFrame(&bytes, case.assignment, &.{ &.{case.first}, &.{case.second} });
+
+        try std.testing.expectError(error.SampleOutOfRange, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder accepts decorrelated samples at both ends of the bit depth" {
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    try appendVerbatimFrame(&bytes, .left_side, &.{ &.{ -32768, 32767 }, &.{ -65535, 65535 } });
+
+    const decoded = try testing.collect(std.testing.allocator, bytes.items);
+    defer decoded.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualSlices(i64, &.{ -32768, 32767 }, decoded.samples[0]);
+    try std.testing.expectEqualSlices(i64, &.{ 32767, -32768 }, decoded.samples[1]);
+}
+
+test "Decoder checks samples against the frame's bit depth, not STREAMINFO's" {
+    // An 8-bit frame in a stream whose STREAMINFO declares 16 bits per sample.
+    var bytes = try testStreamStart(2);
+    defer bytes.deinit(std.testing.allocator);
+    var first = [_]i64{127};
+    var second = [_]i64{-1};
+    var subframes = [_]flacontainer.audio.Subframe{
+        .{ .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 }, .body = .{ .verbatim = &first } },
+        .{ .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 }, .body = .{ .verbatim = &second } },
+    };
+    const frame: flacontainer.audio.Frame = .{
+        .header = .{
+            .blocking_strategy = .fixed,
+            .block_size = 1,
+            .sample_rate = null,
+            .channel_assignment = .left_side,
+            .bits_per_sample = 8,
+            .coded_number = 0,
+        },
+        .subframes = &subframes,
+    };
+    try frame.write(std.testing.allocator, &bytes, 16);
+
+    try std.testing.expectError(error.SampleOutOfRange, testing.collect(std.testing.allocator, bytes.items));
 }
 
 /// Reads `bytes` as interleaved little-endian `SampleType`-wide PCM and
