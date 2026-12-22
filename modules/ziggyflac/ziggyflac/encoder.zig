@@ -98,7 +98,7 @@ pub const EncodeError = std.mem.Allocator.Error ||
 /// exactly `samples`.
 ///
 /// `samples[channel]` holds every sample of that channel across the whole
-/// stream, in playback order, the same layout as `DecodedStream.samples`.
+/// stream, in playback order, the same layout as `stream.DecodedFrame.samples`.
 /// Every channel must hold the same number of samples, at least one.
 ///
 /// The whole stream is encoded in memory (owned by `allocator`, and freed
@@ -325,7 +325,7 @@ fn md5Signature(samples: []const []const i64, bits_per_sample: u6) [16]u8 {
     return signature;
 }
 
-const stream_module = @import("./stream.zig");
+const testing = @import("./testing.zig");
 
 /// Pseudo-random planar samples spanning the whole range of
 /// `bits_per_sample`, with the minimum and the maximum placed first.
@@ -371,10 +371,7 @@ fn expectRoundTrip(samples: []const []const i64, options: Options) !void {
     const bytes = try encodeToBytes(allocator, samples, options);
     defer allocator.free(bytes);
 
-    var reader: std.Io.Reader = .fixed(bytes);
-    const container_stream = try flacontainer.Stream.read(&reader, allocator);
-    defer container_stream.deinit(allocator);
-    const decoded = try stream_module.decode(allocator, container_stream);
+    const decoded = try testing.collect(allocator, bytes);
     defer decoded.deinit(allocator);
 
     try std.testing.expectEqual(options.sample_rate, decoded.sample_rate);
@@ -494,11 +491,10 @@ test "encode refers to STREAMINFO only for rates and depths without a dedicated 
             .stream_info_mode = .complete,
         });
         defer allocator.free(bytes);
-        var reader: std.Io.Reader = .fixed(bytes);
-        const parsed = try flacontainer.Stream.read(&reader, allocator);
+        const parsed = try testing.readFrames(allocator, bytes);
         defer parsed.deinit(allocator);
 
-        const header = parsed.frames[0].header;
+        const header = parsed.items[0].header;
         try std.testing.expectEqual(audio.FrameHeader.sampleRateCode(case.rate) != null, header.sample_rate != null);
         try std.testing.expectEqual(audio.FrameHeader.bitsPerSampleCode(case.depth) != null, header.bits_per_sample != null);
     }
@@ -516,12 +512,11 @@ test "encode numbers frames from 0 and gives only the last one a shorter block" 
         .stream_info_mode = .complete,
     });
     defer allocator.free(bytes);
-    var reader: std.Io.Reader = .fixed(bytes);
-    const parsed = try flacontainer.Stream.read(&reader, allocator);
+    const parsed = try testing.readFrames(allocator, bytes);
     defer parsed.deinit(allocator);
 
-    try std.testing.expectEqual(@as(usize, 4), parsed.frames.len);
-    for (parsed.frames, 0..) |frame, index| {
+    try std.testing.expectEqual(@as(usize, 4), parsed.items.len);
+    for (parsed.items, 0..) |frame, index| {
         try std.testing.expectEqual(audio.BlockingStrategy.fixed, frame.header.blocking_strategy);
         try std.testing.expectEqual(@as(u36, @intCast(index)), frame.header.coded_number);
         try std.testing.expectEqual(@as(u16, if (index < 3) 32 else 5), frame.header.block_size);
@@ -608,7 +603,7 @@ test "encode computes the same MD5 signature as libFLAC for real files" {
         var reader: std.Io.Reader = .fixed(flac_bytes);
         const original = try flacontainer.Stream.read(&reader, allocator);
         defer original.deinit(allocator);
-        const decoded = try stream_module.decode(allocator, original);
+        const decoded = try testing.collect(allocator, flac_bytes);
         defer decoded.deinit(allocator);
         try std.testing.expect(!std.mem.allEqual(u8, &original.stream_info.md5_signature, 0));
 
@@ -640,10 +635,7 @@ test "encode round-trips real files decoded from libFLAC output, in both modes" 
     };
     const allocator = std.testing.allocator;
     for (fixtures) |flac_bytes| {
-        var reader: std.Io.Reader = .fixed(flac_bytes);
-        const original = try flacontainer.Stream.read(&reader, allocator);
-        defer original.deinit(allocator);
-        const decoded = try stream_module.decode(allocator, original);
+        const decoded = try testing.collect(allocator, flac_bytes);
         defer decoded.deinit(allocator);
 
         for (both_modes) |mode| {
@@ -673,12 +665,11 @@ test "encode in fixed0 mode falls back to VERBATIM for a block with a sample of 
     });
     defer allocator.free(bytes);
 
-    var reader: std.Io.Reader = .fixed(bytes);
-    const parsed = try flacontainer.Stream.read(&reader, allocator);
+    const parsed = try testing.readFrames(allocator, bytes);
     defer parsed.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), parsed.frames.len);
-    try std.testing.expectEqual(audio.SubframeType.verbatim, parsed.frames[0].subframes[0].header.subframe_type);
-    try std.testing.expectEqual(audio.SubframeType{ .fixed = 0 }, parsed.frames[1].subframes[0].header.subframe_type);
+    try std.testing.expectEqual(@as(usize, 2), parsed.items.len);
+    try std.testing.expectEqual(audio.SubframeType.verbatim, parsed.items[0].subframes[0].header.subframe_type);
+    try std.testing.expectEqual(audio.SubframeType{ .fixed = 0 }, parsed.items[1].subframes[0].header.subframe_type);
 
     try expectRoundTrip(&samples, .{
         .sample_rate = 44100,

@@ -4,9 +4,10 @@
 //! interpreting the audio. Turning subframes into PCM samples, and PCM
 //! samples into subframes, is the job of the `ziggyflac` module.
 //!
-//! Reading starts with `Stream.read`. Writing is done piece by piece:
-//! `writeMarker`, `metadata.Header.write`, `metadata.StreamInfo.write`, and
-//! `audio.Frame.write`.
+//! Reading starts with `Stream.read`, which parses the metadata, and goes on
+//! with `Stream.nextFrame`, which parses one audio frame at a time. Writing is
+//! done piece by piece: `writeMarker`, `metadata.Header.write`,
+//! `metadata.StreamInfo.write`, and `audio.Frame.write`.
 const std = @import("std");
 
 /// Constants of the FLAC format.
@@ -82,10 +83,11 @@ fn skipLeadingId3v2Tag(reader: *std.Io.Reader) std.Io.Reader.Error!void {
     try reader.discardAll(body_len + footer_len);
 }
 
-/// A fully parsed FLAC stream: the mandatory STREAMINFO metadata block,
-/// every APPLICATION, SEEKTABLE, VORBIS_COMMENT, CUESHEET, and PICTURE block
-/// (RFC 9639 Sections 8.4-8.8), and every audio frame. PADDING blocks
-/// (Section 8.3) are skipped and not kept.
+/// Everything a FLAC stream holds before its audio frames: the mandatory
+/// STREAMINFO metadata block, and every APPLICATION, SEEKTABLE,
+/// VORBIS_COMMENT, CUESHEET, and PICTURE block (RFC 9639 Sections 8.4-8.8).
+/// PADDING blocks (Section 8.3) are skipped and not kept. The audio frames are
+/// not kept either: `nextFrame` reads them one at a time.
 pub const Stream = struct {
     /// The STREAMINFO block (RFC 9639 Section 8.2). If the stream has more
     /// than one, the last one read is kept.
@@ -109,8 +111,6 @@ pub const Stream = struct {
     /// empty, for callers building a `Stream` value directly instead of
     /// through `read` (e.g. in tests).
     pictures: []metadata.Picture = &.{},
-    /// Every frame in the stream, owned by this `Stream` and freed by `deinit`.
-    frames: []audio.Frame,
 
     /// Errors returned by `read`.
     pub const ReadError = ReadMarkerError ||
@@ -121,7 +121,6 @@ pub const Stream = struct {
         metadata.VorbisComment.ReadError ||
         metadata.CueSheet.ReadError ||
         metadata.Picture.ReadError ||
-        audio.Frame.ReadError ||
         error{
             /// The metadata blocks ended without a STREAMINFO block, which
             /// every stream must have (RFC 9639 Section 8.2). The check is
@@ -136,15 +135,10 @@ pub const Stream = struct {
             DuplicateCueSheet,
         };
 
-    /// Reads the marker (see `readMarker`), every metadata block, and every
-    /// audio frame from `reader`, up to the end of the stream. The whole
-    /// stream is held in memory: every frame is parsed and kept until
-    /// `deinit`.
-    ///
-    /// Frames are read until `reader` ends exactly at a frame boundary; a
-    /// stream that ends inside a frame is an error. Both the CRC-8 of every
-    /// frame header and the CRC-16 of every frame are verified. The STREAMINFO
-    /// MD5 signature is stored but not checked against the audio.
+    /// Reads the marker (see `readMarker`) and every metadata block from
+    /// `reader`, and stops before the first audio frame. Call `nextFrame` with
+    /// the same `reader` to read the frames. The STREAMINFO MD5 signature is
+    /// stored but not checked against the audio.
     ///
     /// `allocator` backs every returned value, all owned by the returned
     /// `Stream` and freed together by `deinit`.
@@ -198,23 +192,6 @@ pub const Stream = struct {
         }
         const resolved_stream_info = stream_info orelse return error.MissingStreamInfo;
 
-        var frames: std.ArrayList(audio.Frame) = .empty;
-        errdefer {
-            for (frames.items) |frame| frame.deinit(allocator);
-            frames.deinit(allocator);
-        }
-        while (true) {
-            // A clean end of stream is only valid right at a frame boundary;
-            // any error.EndOfStream from within Frame.read itself (a
-            // truncated frame) still propagates as a real error below.
-            _ = reader.peekByte() catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => |e| return e,
-            };
-            const frame = try audio.Frame.read(reader, allocator, resolved_stream_info.bits_per_sample);
-            try frames.append(allocator, frame);
-        }
-
         return .{
             .stream_info = resolved_stream_info,
             .applications = try applications.toOwnedSlice(allocator),
@@ -222,8 +199,34 @@ pub const Stream = struct {
             .vorbis_comment = vorbis_comment,
             .cue_sheet = cue_sheet,
             .pictures = try pictures.toOwnedSlice(allocator),
-            .frames = try frames.toOwnedSlice(allocator),
         };
+    }
+
+    /// Errors returned by `nextFrame`.
+    pub const NextFrameError = audio.Frame.ReadError;
+
+    /// Reads the next audio frame from `reader`, or returns `null` if `reader`
+    /// ends exactly at a frame boundary, which is the end of the stream.
+    /// `reader` must be the one passed to `read`, not read by anything else in
+    /// between.
+    ///
+    /// A stream that ends inside a frame is an error. Both the CRC-8 of the
+    /// frame header and the CRC-16 of the frame are verified. After an error,
+    /// `reader` is left at an unspecified position, so no further frame can be
+    /// read from it.
+    ///
+    /// The caller owns the returned frame and must call `audio.Frame.deinit` on
+    /// it with the same `allocator`. It does not have to be the one passed to
+    /// `read`.
+    pub fn nextFrame(self: Stream, reader: *std.Io.Reader, allocator: std.mem.Allocator) NextFrameError!?audio.Frame {
+        // A clean end of stream is only valid right at a frame boundary; any
+        // error.EndOfStream from within Frame.read itself (a truncated frame)
+        // still propagates as a real error.
+        _ = reader.peekByte() catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => |e| return e,
+        };
+        return try audio.Frame.read(reader, allocator, self.stream_info.bits_per_sample);
     }
 
     /// Frees everything this `Stream` owns. `allocator` must be the one
@@ -236,10 +239,32 @@ pub const Stream = struct {
         if (self.cue_sheet) |value| value.deinit(allocator);
         for (self.pictures) |picture| picture.deinit(allocator);
         allocator.free(self.pictures);
-        for (self.frames) |frame| frame.deinit(allocator);
-        allocator.free(self.frames);
     }
 };
+
+/// The frames `readTestFrames` read, for tests only.
+const TestFrames = struct {
+    frames: []audio.Frame,
+
+    fn deinit(self: TestFrames) void {
+        for (self.frames) |frame| frame.deinit(std.testing.allocator);
+        std.testing.allocator.free(self.frames);
+    }
+};
+
+/// Reads every remaining frame of `stream` from `reader`, for tests only.
+fn readTestFrames(stream: Stream, reader: *std.Io.Reader) !TestFrames {
+    var frames: std.ArrayList(audio.Frame) = .empty;
+    errdefer {
+        for (frames.items) |frame| frame.deinit(std.testing.allocator);
+        frames.deinit(std.testing.allocator);
+    }
+    while (try stream.nextFrame(reader, std.testing.allocator)) |frame| {
+        errdefer frame.deinit(std.testing.allocator);
+        try frames.append(std.testing.allocator, frame);
+    }
+    return .{ .frames = try frames.toOwnedSlice(std.testing.allocator) };
+}
 
 test {
     std.testing.refAllDecls(metadata);
@@ -345,15 +370,17 @@ test "Stream.read parses a small sample FLAC stream end-to-end" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 44_100), stream.stream_info.sample_rate);
     try std.testing.expectEqual(@as(u4, 2), stream.stream_info.channels);
     try std.testing.expectEqual(@as(u6, 16), stream.stream_info.bits_per_sample);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
-    try std.testing.expectEqual(@as(u16, 2304), stream.frames[0].header.block_size);
-    try std.testing.expectEqual(@as(?u32, 44_100), stream.frames[0].header.sample_rate);
-    try std.testing.expectEqual(@as(usize, 2), stream.frames[0].subframes.len);
-    try std.testing.expectEqual(@as(i64, 0), stream.frames[0].subframes[0].body.constant);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
+    try std.testing.expectEqual(@as(u16, 2304), read.frames[0].header.block_size);
+    try std.testing.expectEqual(@as(?u32, 44_100), read.frames[0].header.sample_rate);
+    try std.testing.expectEqual(@as(usize, 2), read.frames[0].subframes.len);
+    try std.testing.expectEqual(@as(i64, 0), read.frames[0].subframes[0].body.constant);
 }
 
 test "Stream.read parses a variable-blocksize stream, including a multi-byte coded sample number" {
@@ -409,16 +436,18 @@ test "Stream.read parses a variable-blocksize stream, including a multi-byte cod
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), stream.frames.len);
+    try std.testing.expectEqual(@as(usize, 2), read.frames.len);
 
-    try std.testing.expectEqual(audio.BlockingStrategy.variable, stream.frames[0].header.blocking_strategy);
-    try std.testing.expectEqual(@as(u36, 0), stream.frames[0].header.coded_number);
-    try std.testing.expectEqual(@as(i64, 100), stream.frames[0].subframes[0].body.constant);
+    try std.testing.expectEqual(audio.BlockingStrategy.variable, read.frames[0].header.blocking_strategy);
+    try std.testing.expectEqual(@as(u36, 0), read.frames[0].header.coded_number);
+    try std.testing.expectEqual(@as(i64, 100), read.frames[0].subframes[0].body.constant);
 
-    try std.testing.expectEqual(audio.BlockingStrategy.variable, stream.frames[1].header.blocking_strategy);
-    try std.testing.expectEqual(@as(u36, 192), stream.frames[1].header.coded_number);
-    try std.testing.expectEqual(@as(i64, -50), stream.frames[1].subframes[0].body.constant);
+    try std.testing.expectEqual(audio.BlockingStrategy.variable, read.frames[1].header.blocking_strategy);
+    try std.testing.expectEqual(@as(u36, 192), read.frames[1].header.coded_number);
+    try std.testing.expectEqual(@as(i64, -50), read.frames[1].subframes[0].body.constant);
 }
 
 test "Stream.read parses a real encoder-generated FLAC file" {
@@ -431,14 +460,16 @@ test "Stream.read parses a real encoder-generated FLAC file" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 8_000), stream.stream_info.sample_rate);
     try std.testing.expectEqual(@as(u4, 1), stream.stream_info.channels);
     try std.testing.expectEqual(@as(u6, 16), stream.stream_info.bits_per_sample);
     try std.testing.expectEqual(@as(u36, 100), stream.stream_info.total_samples);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
-    try std.testing.expectEqual(@as(u16, 100), stream.frames[0].header.block_size);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames[0].subframes.len);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
+    try std.testing.expectEqual(@as(u16, 100), read.frames[0].header.block_size);
+    try std.testing.expectEqual(@as(usize, 1), read.frames[0].subframes.len);
 
     try std.testing.expectEqualStrings("reference libFLAC 1.5.0 20250211", stream.vorbis_comment.?.vendor);
     try std.testing.expectEqual(@as(usize, 0), stream.vorbis_comment.?.comments.len);
@@ -452,11 +483,13 @@ test "Stream.read parses a real stereo FLAC file with channel decorrelation" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u4, 2), stream.stream_info.channels);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
-    try std.testing.expectEqual(@as(u4, 2), stream.frames[0].header.channel_assignment.channelCount());
-    try std.testing.expectEqual(@as(usize, 2), stream.frames[0].subframes.len);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
+    try std.testing.expectEqual(@as(u4, 2), read.frames[0].header.channel_assignment.channelCount());
+    try std.testing.expectEqual(@as(usize, 2), read.frames[0].subframes.len);
 }
 
 test "Stream.read walks multiple frames" {
@@ -467,11 +500,13 @@ test "Stream.read walks multiple frames" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
-    try std.testing.expect(stream.frames.len > 1);
+    try std.testing.expect(read.frames.len > 1);
 
     var total_samples: usize = 0;
-    for (stream.frames) |frame| total_samples += frame.header.block_size;
+    for (read.frames) |frame| total_samples += frame.header.block_size;
     try std.testing.expectEqual(@as(usize, @intCast(stream.stream_info.total_samples)), total_samples);
 }
 
@@ -483,10 +518,12 @@ test "Stream.read parses real CONSTANT subframes from silence" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
-    try std.testing.expectEqual(audio.SubframeType.constant, stream.frames[0].subframes[0].header.subframe_type);
-    try std.testing.expectEqual(@as(i64, 0), stream.frames[0].subframes[0].body.constant);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
+    try std.testing.expectEqual(audio.SubframeType.constant, read.frames[0].subframes[0].header.subframe_type);
+    try std.testing.expectEqual(@as(i64, 0), read.frames[0].subframes[0].body.constant);
 }
 
 test "Stream.read parses a real SEEKTABLE metadata block" {
@@ -497,9 +534,11 @@ test "Stream.read parses a real SEEKTABLE metadata block" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 8_000), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
 
     try std.testing.expectEqual(@as(usize, 1), stream.seek_table.?.points.len);
     try std.testing.expectEqual(@as(u64, 0), stream.seek_table.?.points[0].sample_number);
@@ -519,9 +558,11 @@ test "Stream.read parses a real PICTURE metadata block" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 8_000), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
 
     try std.testing.expectEqual(@as(usize, 1), stream.pictures.len);
     try std.testing.expectEqual(metadata.PictureType.front_cover, stream.pictures[0].picture_type);
@@ -545,9 +586,11 @@ test "Stream.read parses a real CUESHEET metadata block" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 44_100), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
 
     // flac's cuesheet import adds the lead-out track (170, CD-DA convention)
     // after the one track imported from the .cue file.
@@ -569,9 +612,11 @@ test "Stream.read parses a frame-header sample rate requiring the 8-bit kHz esca
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 37_000), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(?u32, 37_000), stream.frames[0].header.sample_rate);
+    try std.testing.expectEqual(@as(?u32, 37_000), read.frames[0].header.sample_rate);
 }
 
 test "Stream.read parses a frame-header sample rate requiring the direct 16-bit Hz escape" {
@@ -584,9 +629,11 @@ test "Stream.read parses a frame-header sample rate requiring the direct 16-bit 
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 11_025), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(?u32, 11_025), stream.frames[0].header.sample_rate);
+    try std.testing.expectEqual(@as(?u32, 11_025), read.frames[0].header.sample_rate);
 }
 
 test "Stream.read parses a frame-header sample rate requiring the tenths-of-Hz escape" {
@@ -600,9 +647,11 @@ test "Stream.read parses a frame-header sample rate requiring the tenths-of-Hz e
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 12_340), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(?u32, 12_340), stream.frames[0].header.sample_rate);
+    try std.testing.expectEqual(@as(?u32, 12_340), read.frames[0].header.sample_rate);
 }
 
 test "Stream.read parses a frame whose bits-per-sample is inherited from STREAMINFO" {
@@ -649,9 +698,11 @@ test "Stream.read parses a frame whose bits-per-sample is inherited from STREAMI
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
-    try std.testing.expectEqual(@as(?u6, null), stream.frames[0].header.bits_per_sample);
-    try std.testing.expectEqual(@as(i64, 42), stream.frames[0].subframes[0].body.constant);
+    try std.testing.expectEqual(@as(?u6, null), read.frames[0].header.bits_per_sample);
+    try std.testing.expectEqual(@as(i64, 42), read.frames[0].subframes[0].body.constant);
 }
 
 test "Stream.read parses a stream with an APPLICATION metadata block" {
@@ -704,10 +755,12 @@ test "Stream.read parses a stream with an APPLICATION metadata block" {
 
     const stream = try Stream.read(&reader, std.testing.allocator);
     defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
 
     try std.testing.expectEqual(@as(u32, 44_100), stream.stream_info.sample_rate);
-    try std.testing.expectEqual(@as(usize, 1), stream.frames.len);
-    try std.testing.expectEqual(@as(i64, 0), stream.frames[0].subframes[0].body.constant);
+    try std.testing.expectEqual(@as(usize, 1), read.frames.len);
+    try std.testing.expectEqual(@as(i64, 0), read.frames[0].subframes[0].body.constant);
 
     try std.testing.expectEqual(@as(usize, 1), stream.applications.len);
     try std.testing.expectEqualStrings("test", &stream.applications[0].id);
@@ -765,4 +818,49 @@ test "writeMarker emits a marker that readMarker accepts" {
 
     var reader: std.Io.Reader = .fixed(&buffer);
     try readMarker(&reader);
+}
+
+test "Stream.read stops before the first frame" {
+    const bytes = @embedFile("testdata/multiframe.flac");
+    var reader: std.Io.Reader = .fixed(bytes);
+
+    const stream = try Stream.read(&reader, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+
+    // The frame sync code (RFC 9639 Section 9.1) comes next.
+    try std.testing.expectEqual(@as(u8, 0xff), try reader.peekByte());
+}
+
+test "Stream.nextFrame keeps returning null at the end of the stream" {
+    const bytes = @embedFile("testdata/tiny.flac");
+    var reader: std.Io.Reader = .fixed(bytes);
+
+    const stream = try Stream.read(&reader, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &reader);
+    defer read.deinit();
+
+    try std.testing.expectEqual(null, try stream.nextFrame(&reader, std.testing.allocator));
+    try std.testing.expectEqual(null, try stream.nextFrame(&reader, std.testing.allocator));
+}
+
+test "Stream.nextFrame rejects a truncated frame" {
+    const bytes = @embedFile("testdata/tiny.flac");
+    var reader: std.Io.Reader = .fixed(bytes[0 .. bytes.len - 1]);
+
+    const stream = try Stream.read(&reader, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+
+    try std.testing.expectError(error.EndOfStream, stream.nextFrame(&reader, std.testing.allocator));
+}
+
+test "Stream.nextFrame rejects a frame whose CRC-16 does not match" {
+    var bytes = @embedFile("testdata/tiny.flac").*;
+    bytes[bytes.len - 1] ^= 1;
+    var reader: std.Io.Reader = .fixed(&bytes);
+
+    const stream = try Stream.read(&reader, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+
+    try std.testing.expectError(error.CrcMismatch, stream.nextFrame(&reader, std.testing.allocator));
 }
