@@ -1099,13 +1099,17 @@ pub const Frame = struct {
     subframes: []Subframe,
 
     /// Errors returned by `read`.
-    pub const ReadError = FrameHeader.ReadError || Subframe.ReadError || std.mem.Allocator.Error;
+    pub const ReadError = FrameHeader.ReadError || Subframe.ReadError || std.mem.Allocator.Error || error{
+        /// A padding bit between the last subframe and the CRC-16 footer is
+        /// not zero (RFC 9639 Sections 9 and 9.3).
+        InvalidPadding,
+    };
 
     /// Reads a whole frame from `reader`, given the stream's bits per sample
     /// (from STREAMINFO), which is used when the frame header does not encode
     /// its own. Verifies both the header's CRC-8 and the frame's CRC-16
-    /// footer. The returned frame owns its subframes and must be freed with
-    /// `deinit`.
+    /// footer, and that the padding bits before the footer are zero. The
+    /// returned frame owns its subframes and must be freed with `deinit`.
     pub fn read(
         reader: *std.Io.Reader,
         allocator: std.mem.Allocator,
@@ -1144,7 +1148,9 @@ pub const Frame = struct {
             filled += 1;
         }
 
-        bit_reader.alignToByte();
+        // Only the rest of the current byte is read, so this consumes the
+        // padding and leaves the reader aligned at the footer.
+        if (try bit_reader.readBits(bit_reader.bits_remaining) != 0) return error.InvalidPadding;
 
         const expected_crc = FooterCrc.hash(source.recorded.items);
         const actual_crc = try reader.takeInt(u16, .big);
@@ -1501,6 +1507,30 @@ test "BitWriter round-trips unsigned and signed values through BitReader" {
     try std.testing.expectEqual(@as(i64, -1), try bits.readSignedBits(1));
     try std.testing.expectEqual(@as(i64, -123456), try bits.readSignedBits(20));
     try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), try bits.readSignedBits(64));
+}
+
+test "Frame.read rejects padding bits that are not zero" {
+    // fixed, 16 samples (uncommon block size), 44100Hz, mono, 12bit, frame 0
+    const header_bytes = [_]u8{ 0xff, 0xf8, 0x69, 0x04, 0x00, 0x0f };
+    const header = header_bytes ++ [_]u8{HeaderCrc.hash(&header_bytes)};
+
+    // A SUBFRAME_CONSTANT of value 0 takes 20 bits, which leaves 4 padding
+    // bits in the last byte. Both CRCs are correct in every case.
+    for ([_]u8{ 0b0000, 0b0001, 0b1000, 0b1111 }) |padding| {
+        const body = header ++ [_]u8{ 0x00, 0x00, padding };
+        var bytes: [body.len + 2]u8 = undefined;
+        @memcpy(bytes[0..body.len], &body);
+        std.mem.writeInt(u16, bytes[body.len..][0..2], FooterCrc.hash(&body), .big);
+
+        var reader: std.Io.Reader = .fixed(&bytes);
+        const result = Frame.read(&reader, std.testing.allocator, 12);
+        if (padding == 0) {
+            const frame = try result;
+            frame.deinit(std.testing.allocator);
+        } else {
+            try std.testing.expectError(error.InvalidPadding, result);
+        }
+    }
 }
 
 test "FrameHeader.write matches a hand-assembled fixed-blocksize header" {
