@@ -122,10 +122,10 @@ pub const Stream = struct {
         metadata.CueSheet.ReadError ||
         metadata.Picture.ReadError ||
         error{
-            /// The metadata blocks ended without a STREAMINFO block, which
-            /// every stream must have (RFC 9639 Section 8.2). The check is
-            /// made once the last metadata block has been read: a STREAMINFO
-            /// block that does not come first is not rejected.
+            /// The first metadata block is not a STREAMINFO block, which
+            /// every stream must start with (RFC 9639 Sections 8 and 8.2).
+            /// Returned as soon as the header of that block has been read,
+            /// even if a STREAMINFO block follows later.
             MissingStreamInfo,
             /// A second STREAMINFO block appeared (RFC 9639 Section 8.2
             /// permits only one).
@@ -174,6 +174,8 @@ pub const Stream = struct {
         while (!is_last) {
             const header = try metadata.Header.read(reader);
             is_last = header.is_last;
+            // STREAMINFO has to be the first metadata block.
+            if (stream_info == null and header.block_type != .stream_info) return error.MissingStreamInfo;
 
             switch (header.block_type) {
                 .stream_info => {
@@ -197,13 +199,11 @@ pub const Stream = struct {
                 },
                 .picture => try pictures.append(allocator, try readSizedBlock(metadata.Picture, reader, allocator, header.length)),
             }
-
-            if (stream_info == null and is_last) return error.MissingStreamInfo;
         }
-        const resolved_stream_info = stream_info orelse return error.MissingStreamInfo;
 
         return .{
-            .stream_info = resolved_stream_info,
+            // Set by the first iteration, which only accepts STREAMINFO.
+            .stream_info = stream_info.?,
             .applications = try applications.toOwnedSlice(allocator),
             .seek_table = seek_table,
             .vorbis_comment = vorbis_comment,
@@ -885,6 +885,12 @@ test "Stream.read rejects a stream whose first block is not STREAMINFO" {
     const marker_bytes = [_]u8{ 'f', 'L', 'a', 'C' };
     var reader: std.Io.Reader = .fixed(&(marker_bytes ++ padding_header));
     try std.testing.expectError(error.MissingStreamInfo, Stream.read(&reader, std.testing.allocator));
+}
+
+test "Stream.read rejects a STREAMINFO block that does not come first" {
+    const bytes = comptime "fLaC" ++ testBlock(false, .padding, 0, "") ++
+        testBlock(true, .stream_info, 34, &test_stream_info_body);
+    try expectReadError(error.MissingStreamInfo, bytes);
 }
 
 test "Stream.read rejects a stream with a second VORBIS_COMMENT block" {
