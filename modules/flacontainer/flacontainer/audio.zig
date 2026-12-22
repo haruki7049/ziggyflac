@@ -374,8 +374,8 @@ pub const Residual = struct {
         /// The block size is not evenly divisible by the number of
         /// partitions, 2^(partition order) (RFC 9639 Section 9.2.7).
         InvalidPartitionOrder,
-        /// The predictor order is larger than the block size, or than the
-        /// number of samples in the first partition (RFC 9639 Section 9.2.7).
+        /// The predictor order is not smaller than
+        /// `block_size >> partition_order` (RFC 9639 Section 9.2.7).
         InvalidPredictorOrder,
     };
 
@@ -437,8 +437,9 @@ pub const Residual = struct {
         // Every partition holds `block_size >> shift` samples, so a remainder
         // would leave the end of `values` unwritten.
         if (block_size % partition_count != 0) return error.InvalidPartitionOrder;
-        // The warmup samples are taken out of the first partition.
-        if (predictor_order > block_size >> shift) return error.InvalidPredictorOrder;
+        // The warmup samples are taken out of the first partition, which must
+        // still hold at least one residual sample.
+        if (predictor_order >= block_size >> shift) return error.InvalidPredictorOrder;
 
         const values = try allocator.alloc(i32, sample_count);
         errdefer allocator.free(values);
@@ -1683,6 +1684,15 @@ test "Subframe.read rejects a predictor order larger than the first residual par
     // FIXED order 2 with two warmup samples, then partition order 2: each of
     // the 4 partitions of a 4-sample block holds 1 sample.
     try expectSubframeError(error.InvalidPredictorOrder, &.{ 0x14, 0x00, 0x00, 0b0000_1000 }, 8, 4);
+}
+
+test "Subframe.read rejects a predictor order equal to the first residual partition" {
+    // FIXED order 2 with two warmup samples, then partition order 1: each of
+    // the 2 partitions of a 4-sample block holds 2 samples, which leaves none
+    // for the first one.
+    try expectSubframeError(error.InvalidPredictorOrder, &.{ 0x14, 0x00, 0x00, 0x04, 0x03 }, 8, 4);
+    // The same with partition order 0 in a 2-sample block.
+    try expectSubframeError(error.InvalidPredictorOrder, &.{ 0x14, 0x00, 0x00, 0x00, 0x00 }, 8, 2);
 }
 
 test "Subframe.read rejects a block size not evenly divisible by the partition count" {
