@@ -254,29 +254,56 @@ pub const VorbisComment = struct {
     comments: [][]u8,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.ReadAllocError;
+    pub const ReadError = std.Io.Reader.ReadAllocError || error{
+        /// The lengths and the field count in the block add up to more than a
+        /// metadata block can hold (RFC 9639 Section 8.1).
+        InvalidBlockLength,
+    };
 
     /// Reads a VORBIS_COMMENT block body from `reader` (RFC 9639 Section 8.6).
     /// Unlike every other part of the FLAC container, all integers in this
     /// block are little-endian. The returned value owns `vendor` and
     /// `comments` and must be freed with `deinit`.
+    ///
+    /// The block length is not passed in, so the lengths and the field count
+    /// are checked against the largest length a block header can declare
+    /// before any memory is allocated for them (RFC 9639 Section 11).
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!VorbisComment {
-        const vendor_length = try reader.takeInt(u32, .little);
-        const vendor = try reader.readAlloc(allocator, vendor_length);
+        // Bytes of the block body that are not accounted for yet.
+        var remaining: u32 = std.math.maxInt(u24);
+
+        const vendor = try readString(reader, allocator, &remaining);
         errdefer allocator.free(vendor);
 
         const comment_count = try reader.takeInt(u32, .little);
-        const comments = try allocator.alloc([]u8, comment_count);
-        errdefer allocator.free(comments);
+        remaining = std.math.sub(u32, remaining, 4) catch return error.InvalidBlockLength;
+        // Every field takes at least the 4 bytes of its length.
+        if (comment_count > remaining / 4) return error.InvalidBlockLength;
 
-        var filled: usize = 0;
-        errdefer for (comments[0..filled]) |comment| allocator.free(comment);
-        while (filled < comment_count) : (filled += 1) {
-            const comment_length = try reader.takeInt(u32, .little);
-            comments[filled] = try reader.readAlloc(allocator, comment_length);
+        // The list grows with the fields actually read, so a count that the
+        // data does not back up allocates nothing for the missing fields.
+        var comments: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (comments.items) |comment| allocator.free(comment);
+            comments.deinit(allocator);
+        }
+        for (0..comment_count) |_| {
+            const comment = try readString(reader, allocator, &remaining);
+            errdefer allocator.free(comment);
+            try comments.append(allocator, comment);
         }
 
-        return .{ .vendor = vendor, .comments = comments };
+        return .{ .vendor = vendor, .comments = try comments.toOwnedSlice(allocator) };
+    }
+
+    /// Reads a 32-bit little-endian length and the string that follows it, and
+    /// takes both off `remaining`. The caller owns the returned string.
+    fn readString(reader: *std.Io.Reader, allocator: std.mem.Allocator, remaining: *u32) ReadError![]u8 {
+        const length = try reader.takeInt(u32, .little);
+        const left = std.math.sub(u32, remaining.*, 4) catch return error.InvalidBlockLength;
+        if (length > left) return error.InvalidBlockLength;
+        remaining.* = left - length;
+        return reader.readAlloc(allocator, length);
     }
 
     /// Frees `vendor` and `comments`. `allocator` must be the one passed to `read`.
@@ -616,6 +643,31 @@ test "VorbisComment.read parses the vendor string and comments" {
     try std.testing.expectEqualStrings("test", comment.vendor);
     try std.testing.expectEqual(@as(usize, 1), comment.comments.len);
     try std.testing.expectEqualStrings("TITLE=x", comment.comments[0]);
+}
+
+test "VorbisComment.read rejects a comment count that no block can hold" {
+    // An empty vendor string and a count of 2^32-1.
+    var reader: std.Io.Reader = .fixed("\x00\x00\x00\x00" ++ "\xff\xff\xff\xff");
+    try std.testing.expectError(error.InvalidBlockLength, VorbisComment.read(&reader, std.testing.allocator));
+}
+
+test "VorbisComment.read rejects a vendor length that no block can hold" {
+    var reader: std.Io.Reader = .fixed("\xff\xff\xff\xff");
+    try std.testing.expectError(error.InvalidBlockLength, VorbisComment.read(&reader, std.testing.allocator));
+}
+
+test "VorbisComment.read rejects a comment length that no block can hold" {
+    // The vendor string "test", two comments, the comment "a", a length of 2^32-1.
+    var reader: std.Io.Reader = .fixed("\x04\x00\x00\x00test" ++ "\x02\x00\x00\x00" ++ "\x01\x00\x00\x00a" ++ "\xff\xff\xff\xff");
+    try std.testing.expectError(error.InvalidBlockLength, VorbisComment.read(&reader, std.testing.allocator));
+}
+
+test "VorbisComment.read does not allocate for comments that are not there" {
+    // The vendor string "x" and a count of 4_000_000 with no comments after it.
+    var reader: std.Io.Reader = .fixed("\x01\x00\x00\x00x" ++ "\x00\x09\x3d\x00");
+    // Only the vendor string may be allocated.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.EndOfStream, VorbisComment.read(&reader, failing.allocator()));
 }
 
 test "CueSheet.read parses a track with one index point" {
