@@ -116,6 +116,7 @@ What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
 
 - **Stream**: native FLAC (`fLaC` marker). A leading ID3v2 tag is skipped if present.
 - **Metadata blocks**: STREAMINFO, APPLICATION, SEEKTABLE, VORBIS_COMMENT, CUESHEET, and PICTURE are parsed and exposed on `flacontainer.Stream`. PADDING is skipped.
+- **STREAMINFO values**: `flacontainer.metadata.StreamInfo.read`, and so `flacontainer.Stream` and `ziggyflac.stream.Decoder`, returns `error.InvalidBlockSize` for a minimum or maximum block size below 16 or a minimum above the maximum, and `error.InvalidBitsPerSample` for a bit depth below 4. A sample rate of 0 is accepted, because RFC 9639 permits it for data that is not audio.
 - **Frames**: fixed and variable block size streams, with all block size and sample rate codes of the frame header, including the uncommon ones. The CRC-8 of every frame header and the CRC-16 of every frame are verified.
 - **Subframes**: CONSTANT, VERBATIM, FIXED (orders 0 to 4), and LPC (orders 1 to 32), including wasted bits.
 - **Channels**: independent (1 to 8 channels), left/side, right/side, and mid/side. Decorrelation is undone, so the result is always one array per channel.
