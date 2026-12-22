@@ -371,6 +371,9 @@ pub const Residual = struct {
     /// Errors returned by `read`.
     pub const ReadError = BitReader.Error || std.mem.Allocator.Error || error{
         ReservedResidualCodingMethod,
+        /// The block size is not evenly divisible by the number of
+        /// partitions, 2^(partition order) (RFC 9639 Section 9.2.7).
+        InvalidPartitionOrder,
         /// The predictor order is larger than the block size, or than the
         /// number of samples in the first partition (RFC 9639 Section 9.2.7).
         InvalidPredictorOrder,
@@ -431,6 +434,9 @@ pub const Residual = struct {
         const partition_order: u5 = @intCast(try bits.readBits(4));
         const partition_count = @as(usize, 1) << partition_order;
         const shift: u4 = @intCast(partition_order);
+        // Every partition holds `block_size >> shift` samples, so a remainder
+        // would leave the end of `values` unwritten.
+        if (block_size % partition_count != 0) return error.InvalidPartitionOrder;
         // The warmup samples are taken out of the first partition.
         if (predictor_order > block_size >> shift) return error.InvalidPredictorOrder;
 
@@ -1677,6 +1683,14 @@ test "Subframe.read rejects a predictor order larger than the first residual par
     // FIXED order 2 with two warmup samples, then partition order 2: each of
     // the 4 partitions of a 4-sample block holds 1 sample.
     try expectSubframeError(error.InvalidPredictorOrder, &.{ 0x14, 0x00, 0x00, 0b0000_1000 }, 8, 4);
+}
+
+test "Subframe.read rejects a block size not evenly divisible by the partition count" {
+    // FIXED order 0, then partition order 1 in a 5-sample block: two
+    // partitions of Rice parameter 0, holding two zero samples each.
+    try expectSubframeError(error.InvalidPartitionOrder, &.{ 0x10, 0x04, 0x30, 0xc0 }, 8, 5);
+    // Partition order 2 in a 6-sample block: four partitions of one sample each.
+    try expectSubframeError(error.InvalidPartitionOrder, &.{ 0x10, 0x08, 0x21, 0x08, 0x40 }, 8, 6);
 }
 
 test "Subframe.read rejects wasted bits that leave no bits per sample" {
