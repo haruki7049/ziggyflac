@@ -88,10 +88,20 @@ pub const StreamInfo = struct {
     md5_signature: [16]u8,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.Error;
+    pub const ReadError = std.Io.Reader.Error || error{
+        /// The minimum or maximum block size is below 16, or the minimum is
+        /// greater than the maximum (RFC 9639 Section 8.2).
+        InvalidBlockSize,
+        /// The bits per sample are below 4 (RFC 9639 Section 8.2).
+        InvalidBitsPerSample,
+    };
 
     /// Reads a STREAMINFO block body from `reader`. The 34-byte body is
     /// assumed to immediately follow a `Header` with `block_type == .stream_info`.
+    ///
+    /// A block size or bit depth that RFC 9639 Section 8.2 does not allow is an
+    /// error. A sample rate of 0 is accepted, because the same section permits
+    /// it for data that is not audio.
     pub fn read(reader: *std.Io.Reader) ReadError!StreamInfo {
         const min_block_size = try reader.takeInt(u16, .big);
         const max_block_size = try reader.takeInt(u16, .big);
@@ -108,6 +118,11 @@ pub const StreamInfo = struct {
         const total_samples: u36 = @truncate(packed_bits);
 
         const md5_signature = (try reader.takeArray(16)).*;
+
+        // Both block sizes are at most 65535 by their width, so these two
+        // checks keep both in the 16-65535 range.
+        if (min_block_size < 16 or min_block_size > max_block_size) return error.InvalidBlockSize;
+        if (bits_per_sample_minus_one < 3) return error.InvalidBitsPerSample;
 
         return .{
             .min_block_size = min_block_size,
@@ -592,6 +607,59 @@ test "StreamInfo.read parses a valid STREAMINFO body" {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
     }, &stream_info.md5_signature);
+}
+
+/// A STREAMINFO body with the given values, 1 channel and every other field 0,
+/// for tests only. The values are not checked, unlike with `StreamInfo.write`.
+fn testStreamInfoBody(
+    min_block_size: u16,
+    max_block_size: u16,
+    sample_rate: u20,
+    bits_per_sample: u6,
+) [StreamInfo.body_length]u8 {
+    var body: [StreamInfo.body_length]u8 = @splat(0);
+    std.mem.writeInt(u16, body[0..2], min_block_size, .big);
+    std.mem.writeInt(u16, body[2..4], max_block_size, .big);
+    const packed_bits: u64 = (@as(u64, sample_rate) << 44) | (@as(u64, bits_per_sample - 1) << 36);
+    std.mem.writeInt(u64, body[10..18], packed_bits, .big);
+    return body;
+}
+
+/// Expects `StreamInfo.read` to fail with `expected` on `body`, for tests only.
+fn expectStreamInfoError(expected: StreamInfo.ReadError, body: [StreamInfo.body_length]u8) !void {
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(expected, StreamInfo.read(&reader));
+}
+
+test "StreamInfo.read rejects a block size below 16" {
+    try expectStreamInfoError(error.InvalidBlockSize, testStreamInfoBody(0, 4096, 8000, 16));
+    try expectStreamInfoError(error.InvalidBlockSize, testStreamInfoBody(15, 4096, 8000, 16));
+    try expectStreamInfoError(error.InvalidBlockSize, testStreamInfoBody(15, 15, 8000, 16));
+}
+
+test "StreamInfo.read rejects a minimum block size above the maximum" {
+    try expectStreamInfoError(error.InvalidBlockSize, testStreamInfoBody(4096, 4095, 8000, 16));
+    try expectStreamInfoError(error.InvalidBlockSize, testStreamInfoBody(16, 0, 8000, 16));
+}
+
+test "StreamInfo.read rejects a bit depth below 4" {
+    for (1..4) |bits_per_sample| {
+        const body = testStreamInfoBody(4096, 4096, 8000, @intCast(bits_per_sample));
+        try expectStreamInfoError(error.InvalidBitsPerSample, body);
+    }
+}
+
+test "StreamInfo.read accepts the limits of the block sizes and bit depths" {
+    for ([_][StreamInfo.body_length]u8{
+        testStreamInfoBody(16, 16, 8000, 4),
+        testStreamInfoBody(16, 65535, 8000, 32),
+        testStreamInfoBody(65535, 65535, 8000, 16),
+        // A sample rate of 0 stands for data that is not audio.
+        testStreamInfoBody(4096, 4096, 0, 16),
+    }) |body| {
+        var reader: std.Io.Reader = .fixed(&body);
+        _ = try StreamInfo.read(&reader);
+    }
 }
 
 test "StreamInfo.read rejects a truncated stream" {

@@ -160,8 +160,8 @@ fn verifySampleRange(channels: []const []const i64, bits_per_sample: u6) error{S
 
 fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontainer.metadata.StreamInfo {
     return .{
-        .min_block_size = 0,
-        .max_block_size = 0,
+        .min_block_size = 16,
+        .max_block_size = 65535,
         .min_frame_size = 0,
         .max_frame_size = 0,
         .sample_rate = sample_rate,
