@@ -35,6 +35,15 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(flacontainer_lib);
 
+    // Docs
+    const docs_step = b.step("docs", "Emit docs");
+    const docs_install = b.addInstallDirectory(.{
+        .source_dir = ziggyflac_lib.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "share/ziggyflac/docs",
+    });
+    docs_step.dependOn(&docs_install.step);
+
     // Tests
     const ziggyflac_mod_tests = b.addTest(.{
         .root_module = ziggyflac,
