@@ -156,7 +156,9 @@ fn freeSamples(allocator: std.mem.Allocator, samples: [][]i64) void {
 }
 
 /// Encodes `case`, has `flac` decode the stream, and compares the PCM it
-/// writes with the samples that were encoded. `dir` holds the temporary files.
+/// writes with the samples that were encoded. The stream is also decoded by
+/// `ziggyflac.stream.Decoder`, which must accept what `flac` accepts here.
+/// `dir` holds the temporary files.
 fn checkCase(dir: std.Io.Dir, case: Case) !void {
     errdefer reportFailure(case);
     const allocator = std.testing.allocator;
@@ -198,6 +200,28 @@ fn checkCase(dir: std.Io.Dir, case: Case) !void {
     defer allocator.free(expected);
     try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expect(std.mem.eql(u8, expected, actual));
+
+    try checkDecoder(encoded.written(), samples);
+}
+
+/// Decodes `bytes` with `ziggyflac.stream.Decoder` and compares the samples of
+/// every frame with `expected`.
+fn checkDecoder(bytes: []const u8, expected: []const []const i64) !void {
+    const allocator = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed(bytes);
+    var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
+    defer decoder.deinit();
+
+    var decoded: usize = 0;
+    while (try decoder.next()) |frame| {
+        defer frame.deinit(allocator);
+        const length = frame.samples[0].len;
+        for (expected, frame.samples) |channel, samples| {
+            try std.testing.expectEqualSlices(i64, channel[decoded..][0..length], samples);
+        }
+        decoded += length;
+    }
+    try std.testing.expectEqual(expected[0].len, decoded);
 }
 
 /// The contents of the `data` chunk of a WAVE file.
