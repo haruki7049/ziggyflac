@@ -30,6 +30,9 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
     /// A frame's channel count, after undoing its channel decorrelation,
     /// did not match STREAMINFO's declared channel count.
     ChannelCountMismatch,
+    /// A frame header declared a bit depth other than STREAMINFO's (RFC 9639
+    /// Section 9 lets a decoder stop decoding on such a change).
+    BitsPerSampleMismatch,
     /// A decoded sample does not fit the frame's bit depth, which makes the
     /// frame invalid (RFC 9639 Section 5).
     SampleOutOfRange,
@@ -39,9 +42,9 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// with the length of the stream.
 ///
 /// The format of the samples is STREAMINFO's, found in `stream.stream_info`.
-/// A frame header must refer to STREAMINFO's sample rate or state the same one.
-/// The frame headers' own bit depth is not compared with STREAMINFO's.
-/// Each frame's samples must fit that frame's own bit depth.
+/// A frame header must refer to STREAMINFO's sample rate or state the same one,
+/// and likewise for the bit depth, so a stream that changes either is rejected.
+/// Each frame's samples must fit that bit depth.
 /// Each frame's block size is checked against STREAMINFO's minimum and maximum
 /// block sizes (RFC 9639 Section 8.2).
 /// The STREAMINFO MD5 signature is compared with the decoded samples at the end
@@ -139,8 +142,12 @@ pub const Decoder = struct {
     /// sample rate other than STREAMINFO's, including any rate when
     /// STREAMINFO's is 0. A header that refers to STREAMINFO is accepted.
     ///
+    /// Returns `error.BitsPerSampleMismatch` for a frame whose header declares
+    /// a bit depth other than STREAMINFO's. A header that takes the bit depth
+    /// from STREAMINFO (code 0b000) always matches.
+    ///
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
-    /// outside the signed range of the frame's bit depth.
+    /// outside the signed range of the bit depth.
     ///
     /// Returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum
     /// block size. Only the last frame may be below the minimum block size,
@@ -239,6 +246,12 @@ fn decodeFrame(
     var frame_alive = true;
     defer if (frame_alive) frame.deinit(allocator);
 
+    // A header without a bit depth takes STREAMINFO's (RFC 9639 Section 9.1.4).
+    const bits_per_sample = stream_info.bits_per_sample;
+    if (frame.header.bits_per_sample) |frame_bits| {
+        if (frame_bits != bits_per_sample) return error.BitsPerSampleMismatch;
+    }
+
     const subframe_samples = try allocator.alloc([]i64, frame.subframes.len);
     var subframes_filled: usize = 0;
     defer {
@@ -251,7 +264,6 @@ fn decodeFrame(
     }
 
     const channel_assignment = frame.header.channel_assignment;
-    const bits_per_sample = frame.header.bits_per_sample orelse stream_info.bits_per_sample;
     frame.deinit(allocator);
     frame_alive = false;
 
@@ -647,30 +659,50 @@ test "Decoder accepts decorrelated samples at both ends of the bit depth" {
     try std.testing.expectEqualSlices(i64, &.{ 32767, -32768 }, decoded.samples[1]);
 }
 
-test "Decoder checks samples against the frame's bit depth, not STREAMINFO's" {
-    // An 8-bit frame in a stream whose STREAMINFO declares 16 bits per sample.
-    var bytes = try testStreamStart(2);
-    defer bytes.deinit(std.testing.allocator);
-    var first = [_]i64{127};
-    var second = [_]i64{-1};
+/// Appends a one-sample mono frame whose header declares `header_bits` as its
+/// bit depth, or takes STREAMINFO's if it is `null`, for tests only. The sample
+/// is written with `sample_width` bits.
+fn appendDepthFrame(out: *std.ArrayList(u8), header_bits: ?u6, sample_width: u6) !void {
+    var samples = [_]i64{5};
     var subframes = [_]flacontainer.audio.Subframe{
-        .{ .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 }, .body = .{ .verbatim = &first } },
-        .{ .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 }, .body = .{ .verbatim = &second } },
+        .{ .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 }, .body = .{ .verbatim = &samples } },
     };
     const frame: flacontainer.audio.Frame = .{
         .header = .{
             .blocking_strategy = .fixed,
             .block_size = 1,
             .sample_rate = null,
-            .channel_assignment = .left_side,
-            .bits_per_sample = 8,
+            .channel_assignment = .{ .independent = 1 },
+            .bits_per_sample = header_bits,
             .coded_number = 0,
         },
         .subframes = &subframes,
     };
-    try frame.write(std.testing.allocator, &bytes, 16);
+    try frame.write(std.testing.allocator, out, sample_width);
+}
 
-    try std.testing.expectError(error.SampleOutOfRange, testing.collect(std.testing.allocator, bytes.items));
+test "Decoder rejects a frame whose bit depth differs from STREAMINFO" {
+    // Both a lower and a higher bit depth than STREAMINFO's 16 bits.
+    for ([_]u6{ 8, 24 }) |bits_per_sample| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        try appendDepthFrame(&bytes, bits_per_sample, bits_per_sample);
+
+        try std.testing.expectError(error.BitsPerSampleMismatch, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder accepts a frame that declares STREAMINFO's bit depth or takes it from there" {
+    for ([_]?u6{ 16, null }) |header_bits| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        try appendDepthFrame(&bytes, header_bits, 16);
+
+        const decoded = try testing.collect(std.testing.allocator, bytes.items);
+        defer decoded.deinit(std.testing.allocator);
+
+        try std.testing.expectEqualSlices(i64, &.{5}, decoded.samples[0]);
+    }
 }
 
 /// A mono 16-bit stream whose STREAMINFO declares `min_block_size` and
