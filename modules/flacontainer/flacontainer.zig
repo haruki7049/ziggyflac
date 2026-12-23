@@ -534,6 +534,21 @@ test "Stream.read allocates little for a long block that the input does not back
     }
 }
 
+test "Stream.read allocates little for a long APPLICATION or SEEKTABLE block that the input does not back up" {
+    // These blocks have no length field of their own: the length in the block
+    // header alone tells how much they hold. Both headers declare close to the
+    // largest one, and the input ends early in the body.
+    const application = test_stream_start ++ [_]u8{ 0x82, 0xff, 0xff, 0xff } ++ "test";
+    // 0xfffff6 is the largest whole number of seek points, followed by one of them.
+    const seek_table = test_stream_start ++ [_]u8{ 0x83, 0xff, 0xff, 0xf6 } ++ @as([18]u8, @splat(0));
+    inline for (.{ application, seek_table }) |bytes| {
+        var reader: std.Io.Reader = .fixed(bytes);
+        var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        try std.testing.expectError(error.EndOfStream, Stream.read(&reader, counting.allocator()));
+        try std.testing.expect(counting.allocated_bytes < 64 * 1024);
+    }
+}
+
 test "Stream.read parses a small sample FLAC stream end-to-end" {
     // STREAMINFO body: 44100 Hz, 2 channels, 16 bits per sample.
     const stream_info_body = [_]u8{

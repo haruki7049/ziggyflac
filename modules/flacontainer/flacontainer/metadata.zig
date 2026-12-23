@@ -233,6 +233,9 @@ pub const Application = struct {
     /// Reads an APPLICATION block body of `length` bytes from `reader`.
     /// The returned value owns `data` and must be freed with `deinit`.
     ///
+    /// `data` grows as its bytes arrive, so a `length` that the input does not
+    /// back up allocates little (RFC 9639 Section 11).
+    ///
     /// The buffer of `reader` must hold at least 4 bytes, or
     /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
     /// `std.Io.Reader.fixed` reader of any length is accepted.
@@ -240,7 +243,7 @@ pub const Application = struct {
         if (length < 4) return error.InvalidBlockLength;
         try reader_buffer.check(reader, 4);
         const id = (try reader.takeArray(4)).*;
-        const data = try reader.readAlloc(allocator, length - 4);
+        const data = try block_field.readAlloc(reader, allocator, length - 4);
         return .{ .id = id, .data = data };
     }
 
@@ -305,27 +308,31 @@ pub const SeekTable = struct {
     /// Reads a SEEKTABLE block body of `length` bytes from `reader`.
     /// The returned value owns `points` and must be freed with `deinit`.
     ///
+    /// `points` grows as the points are read, so a `length` that the input does
+    /// not back up allocates little (RFC 9639 Section 11).
+    ///
     /// The buffer of `reader` must be large enough for `SeekPoint.read`, unless
     /// `length` is 0.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator, length: u24) ReadError!SeekTable {
         if (length % point_size != 0) return error.InvalidBlockLength;
         const count = length / point_size;
-        const points = try allocator.alloc(SeekPoint, count);
-        errdefer allocator.free(points);
+        var points: std.ArrayList(SeekPoint) = .empty;
+        errdefer points.deinit(allocator);
         // Placeholder points have the largest sample number, so requiring every
         // other point to be above the one before it also keeps all of the
         // placeholders at the end of the table.
         const placeholder = std.math.maxInt(u64);
         var previous: ?u64 = null;
-        for (points) |*point| {
-            point.* = try SeekPoint.read(reader);
+        for (0..count) |_| {
+            const point = try SeekPoint.read(reader);
             if (previous) |sample_number| {
                 if (point.sample_number != placeholder and point.sample_number <= sample_number)
                     return error.InvalidSeekPointOrder;
             }
             previous = point.sample_number;
+            try points.append(allocator, point);
         }
-        return .{ .points = points };
+        return .{ .points = try points.toOwnedSlice(allocator) };
     }
 
     /// Frees `points`. `allocator` must be the one passed to `read`.
