@@ -209,7 +209,11 @@ pub const Stream = struct {
                     stream_info = try metadata.StreamInfo.read(reader);
                 },
                 .padding => try metadata.Padding.skip(reader, header.length),
-                .application => try applications.append(allocator, try metadata.Application.read(reader, allocator, header.length)),
+                .application => {
+                    const application = try metadata.Application.read(reader, allocator, header.length);
+                    errdefer application.deinit(allocator);
+                    try applications.append(allocator, application);
+                },
                 .seek_table => {
                     if (seek_table != null) return error.DuplicateSeekTable;
                     seek_table = try metadata.SeekTable.read(reader, allocator, header.length);
@@ -222,14 +226,26 @@ pub const Stream = struct {
                     if (cue_sheet != null) return error.DuplicateCueSheet;
                     cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length);
                 },
-                .picture => try pictures.append(allocator, try readSizedBlock(metadata.Picture, reader, allocator, header.length)),
+                .picture => {
+                    const picture = try readSizedBlock(metadata.Picture, reader, allocator, header.length);
+                    errdefer picture.deinit(allocator);
+                    try pictures.append(allocator, picture);
+                },
             }
+        }
+
+        const owned_applications = try applications.toOwnedSlice(allocator);
+        // `toOwnedSlice` empties the list, so its `errdefer` no longer frees
+        // these if the conversion of `pictures` below fails.
+        errdefer {
+            for (owned_applications) |application| application.deinit(allocator);
+            allocator.free(owned_applications);
         }
 
         return .{
             // Set by the first iteration, which only accepts STREAMINFO.
             .stream_info = stream_info.?,
-            .applications = try applications.toOwnedSlice(allocator),
+            .applications = owned_applications,
             .seek_table = seek_table,
             .vorbis_comment = vorbis_comment,
             .cue_sheet = cue_sheet,
@@ -963,6 +979,39 @@ test "Stream.read rejects a stream with a second VORBIS_COMMENT block" {
         vorbis_comment_header_last ++ vorbis_comment_body));
 
     try std.testing.expectError(error.DuplicateVorbisComment, Stream.read(&reader, std.testing.allocator));
+}
+
+/// Reads `bytes` as a stream and frees it, for the allocation failure test.
+fn readAndFree(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(bytes);
+    const stream = try Stream.read(&reader, allocator);
+    stream.deinit(allocator);
+}
+
+test "Stream.read frees everything when an allocation fails" {
+    // Two APPLICATION blocks, two PICTURE blocks, and one of each other block
+    // that allocates.
+    const application = "test" ++ [_]u8{0x01};
+    // One seek point: sample 0, offset 0, 1 sample.
+    const seek_point = @as([17]u8, @splat(0)) ++ [_]u8{0x01};
+    // Vendor "v" and the single comment "A=b", lengths in little-endian.
+    const vorbis_comment = [_]u8{ 1, 0, 0, 0, 'v', 1, 0, 0, 0, 3, 0, 0, 0, 'A', '=', 'b' };
+    // A CUESHEET of 432 bytes, too long for `testBlock`: not CD-DA, and only
+    // the lead-out track, number 255.
+    const cue_sheet = [_]u8{ 0x05, 0x00, 0x01, 0xb0 } ++ @as([395]u8, @splat(0)) ++ [_]u8{1} ++
+        @as([8]u8, @splat(0)) ++ [_]u8{255} ++ @as([27]u8, @splat(0));
+    // A front cover with a 1-byte MIME type, description, and data.
+    const picture = [_]u8{ 0, 0, 0, 3, 0, 0, 0, 1, 'm', 0, 0, 0, 1, 'd' } ++
+        @as([16]u8, @splat(0)) ++ [_]u8{ 0, 0, 0, 1, 0xff };
+    const bytes = comptime test_stream_start ++
+        testBlock(false, .application, application.len, application) ++
+        testBlock(false, .application, application.len, application) ++
+        testBlock(false, .seek_table, seek_point.len, &seek_point) ++
+        testBlock(false, .vorbis_comment, vorbis_comment.len, &vorbis_comment) ++
+        cue_sheet ++
+        testBlock(false, .picture, picture.len, &picture) ++
+        testBlock(true, .picture, picture.len, &picture);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readAndFree, .{@as([]const u8, bytes)});
 }
 
 test "writeMarker emits a marker that readMarker accepts" {
