@@ -122,9 +122,10 @@ What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
 - **Frames**: fixed and variable block size streams, with all block size and sample rate codes of the frame header, including the uncommon ones. The CRC-8 of every frame header and the CRC-16 of every frame are verified. `ziggyflac.stream.Decoder` returns `error.BlockingStrategyChanged` for a frame whose blocking strategy bit differs from the first frame's; `flacontainer.Stream` does not make this check.
 - **Subframes**: CONSTANT, VERBATIM, FIXED (orders 0 to 4), and LPC (orders 1 to 32), including wasted bits.
 - **Channels**: independent (1 to 8 channels), left/side, right/side, and mid/side. Decorrelation is undone, so the result is always one array per channel.
-- **Output**: planar `i64` samples. Bit depths up to 32 are supported; the tests cover 8, 16, 24, and 32 bits per sample. `ziggyflac.stream.Decoder` returns `error.SampleOutOfRange` for a frame with a decoded sample that does not fit the frame's bit depth.
+- **Output**: planar `i64` samples. Bit depths up to 32 are supported; the tests cover 8, 12, 16, 20, 24, and 32 bits per sample. `ziggyflac.stream.Decoder` returns `error.SampleOutOfRange` for a frame with a decoded sample that does not fit the frame's bit depth.
 - **Frame length**: `ziggyflac.stream.Decoder` returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum block size, and for a frame below the minimum block size (every frame of 1 to 15 samples included) that another frame follows. Only the last frame may be that short, so the error for it is returned by the call after the one that returns the short frame. `flacontainer.Stream` does not make this check.
 - **Total sample count**: unless STREAMINFO declares it as 0 (unknown), `ziggyflac.stream.Decoder` returns `error.SampleCountMismatch` for a frame that exceeds it, and at the end of a stream that holds fewer samples, such as a file cut at a frame boundary. `flacontainer.Stream` does not make this check.
+- **MD5 signature**: unless STREAMINFO's MD5 signature is all zeros (unknown), `ziggyflac.stream.Decoder` compares it with the decoded samples and returns `error.Md5Mismatch` at the end of a stream that does not match it, in place of `null`. Every frame has been returned by then. `flacontainer.Stream` does not make this check.
 - **Frame and sample numbers**: `ziggyflac.stream.Decoder` returns `error.CodedNumberMismatch` for a frame whose coded number is not the number of frames (fixed block size) or samples (variable block size) preceding it, so missing, repeated, or reordered frames are rejected, as is a stream that starts in the middle of a longer one without renumbered frames. `flacontainer.Stream` does not make this check.
 
 ## Encoding
@@ -152,7 +153,6 @@ Any other sample rate or bit depth is written as a reference to STREAMINFO inste
 
 - There is no seeking. SEEKTABLE blocks are parsed, but not used.
 - Every metadata block except PADDING, PICTURE included, is held in memory until `deinit`.
-- The STREAMINFO MD5 signature is not verified when decoding.
 - Ogg FLAC is not supported: only native FLAC streams are read.
 - Metadata blocks of a reserved type (RFC 9639 Section 8.1) are not skipped; they make `Stream.read` fail with `error.InvalidBlockType`.
 - The encoder only writes VERBATIM and FIXED order 0 subframes, with independent channels and a fixed block size, so its output is larger than that of a real FLAC encoder.
