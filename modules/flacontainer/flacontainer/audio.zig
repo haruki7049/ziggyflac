@@ -772,6 +772,8 @@ pub const FrameHeader = struct {
         ReservedSampleRate,
         ReservedChannelAssignment,
         ReservedSampleSize,
+        /// The coded number is not a well-formed sequence of Table 18, or
+        /// uses more bytes than its value needs (RFC 9639 Section 9.1.5).
         InvalidCodedNumber,
         CrcMismatch,
     };
@@ -1069,7 +1071,10 @@ fn writeCodedNumber(bits: *BitWriter, value: u36) BitWriter.Error!void {
 
 /// Reads the UTF-8-like variable-length coded number that follows a frame
 /// header's fixed fields (RFC 9639 Section 9.1.5): 7 bits in 1 byte up to
-/// 36 bits in 7 bytes.
+/// 36 bits in 7 bytes. An overlong form, which spends more bytes than the
+/// value needs, is rejected: Table 18 gives each number range one length, and
+/// RFC 3629 Section 3, whose procedure Section 9.1.5 follows, requires
+/// decoders to reject invalid sequences.
 fn readCodedNumber(source: *RecordingByteSource) FrameHeader.ReadError!u36 {
     const first = try source.takeByte();
     if (first & 0x80 == 0) return first;
@@ -1104,6 +1109,9 @@ fn readCodedNumber(source: *RecordingByteSource) FrameHeader.ReadError!u36 {
         if (continuation & 0xc0 != 0x80) return error.InvalidCodedNumber;
         value = (value << 6) | (continuation & 0x3f);
     }
+    // The smallest value that needs 2, 3, ... 7 bytes.
+    const minimums = [_]u36{ 1 << 7, 1 << 11, 1 << 16, 1 << 21, 1 << 26, 1 << 31 };
+    if (value < minimums[continuation_bytes - 1]) return error.InvalidCodedNumber;
     return value;
 }
 
@@ -1664,6 +1672,24 @@ test "FrameHeader.write round-trips coded numbers of every length" {
         try header.write(std.testing.allocator, &out);
         var reader: std.Io.Reader = .fixed(out.items);
         try std.testing.expectEqual(header, try FrameHeader.read(&reader, std.testing.allocator));
+    }
+}
+
+test "readCodedNumber rejects overlong forms" {
+    const overlong = [_][]const u8{
+        &.{ 0xc0, 0x80 }, // 0 in 2 bytes
+        &.{ 0xc1, 0xbf }, // 0x7f in 2 bytes
+        &.{ 0xe0, 0x9f, 0xbf }, // 0x7ff in 3 bytes
+        &.{ 0xf0, 0x8f, 0xbf, 0xbf }, // 0xffff in 4 bytes
+        &.{ 0xf8, 0x87, 0xbf, 0xbf, 0xbf }, // 0x1fffff in 5 bytes
+        &.{ 0xfc, 0x83, 0xbf, 0xbf, 0xbf, 0xbf }, // 0x3ffffff in 6 bytes
+        &.{ 0xfe, 0x81, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf }, // 0x7fffffff in 7 bytes
+    };
+    for (overlong) |bytes| {
+        var reader: std.Io.Reader = .fixed(bytes);
+        var source = RecordingByteSource{ .reader = &reader, .allocator = std.testing.allocator };
+        defer source.deinit();
+        try std.testing.expectError(error.InvalidCodedNumber, readCodedNumber(&source));
     }
 }
 
