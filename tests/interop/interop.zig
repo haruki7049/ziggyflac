@@ -1,6 +1,8 @@
 //! Interoperability tests: streams written by `ziggyflac.encoder.encode` are
 //! decoded by the reference `flac` decoder, and the PCM it writes is compared
-//! with the samples that were encoded.
+//! with the samples that were encoded. In the other direction, a seek table
+//! written by the reference `flac` encoder is read back by
+//! `ziggyflac.stream.Decoder`.
 //!
 //! The encoder is otherwise only checked against this repository's own
 //! decoder, so a stream that both misread in the same way would go unnoticed.
@@ -372,4 +374,56 @@ test "Layer D: a fixed-seed pseudo-random sample of further combinations" {
             .seed = random.int(u64),
         });
     }
+}
+
+test "Decoder accepts a seek table written by flac, with placeholders" {
+    try requireFlac();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 40960 samples, which is 10 frames of the 4096 samples `flac` puts in one.
+    const samples = try generateSamples(allocator, .{ .block_size = 20480, .content = .ramp, .length = .block_multiple });
+    defer freeSamples(allocator, samples);
+
+    var encoded: std.Io.Writer.Allocating = .init(allocator);
+    defer encoded.deinit();
+    try encoder.encode(allocator, &encoded.writer, @ptrCast(samples), .{
+        .sample_rate = baseline.sample_rate,
+        .bits_per_sample = baseline.bits_per_sample,
+        .block_size = 4096,
+        .subframe_mode = .fixed0,
+        .stream_info_mode = .complete,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
+
+    // Asking for more points than there are frames makes several of them fall
+    // in one frame, and `flac` turns the duplicates into placeholders.
+    const result = try std.process.run(allocator, io, .{
+        .argv = &.{ "flac", "--silent", "--force", "--seekpoint=100x", "--output-name=seek.flac", "in.flac" },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (!result.term.success()) {
+        std.debug.print("flac could not write the seek table ({any}): {s}\n", .{ result.term, result.stderr });
+        return error.FlacFailed;
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "seek.flac", allocator, .unlimited);
+    defer allocator.free(bytes);
+
+    var reader: std.Io.Reader = .fixed(bytes);
+    var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
+    defer decoder.deinit();
+
+    var points: usize = 0;
+    var placeholders: usize = 0;
+    for (decoder.stream.seek_table.?.points) |point| {
+        if (point.sample_number == std.math.maxInt(u64)) placeholders += 1 else points += 1;
+    }
+    try std.testing.expect(points > 1);
+    try std.testing.expect(placeholders > 0);
+
+    try checkDecoder(bytes, samples);
 }

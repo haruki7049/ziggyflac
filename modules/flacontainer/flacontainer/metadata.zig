@@ -233,6 +233,9 @@ pub const SeekPoint = struct {
 };
 
 /// The SEEKTABLE metadata block (RFC 9639 Section 8.5): a table of seek points.
+///
+/// `read` checks the order of the sample numbers only. The offsets and frame
+/// sample counts are not checked against the audio frames.
 pub const SeekTable = struct {
     /// Seek points, owned by this `SeekTable` and freed by `deinit`.
     points: []SeekPoint,
@@ -244,6 +247,10 @@ pub const SeekTable = struct {
     pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
         /// `length` is not a whole number of seek points.
         InvalidBlockLength,
+        /// The sample numbers are not in ascending order, one of them is
+        /// repeated, or a placeholder point is followed by another kind of
+        /// point (RFC 9639 Section 8.5.1).
+        InvalidSeekPointOrder,
     };
 
     /// Reads a SEEKTABLE block body of `length` bytes from `reader`.
@@ -253,7 +260,19 @@ pub const SeekTable = struct {
         const count = length / point_size;
         const points = try allocator.alloc(SeekPoint, count);
         errdefer allocator.free(points);
-        for (points) |*point| point.* = try SeekPoint.read(reader);
+        // Placeholder points have the largest sample number, so requiring every
+        // other point to be above the one before it also keeps all of the
+        // placeholders at the end of the table.
+        const placeholder = std.math.maxInt(u64);
+        var previous: ?u64 = null;
+        for (points) |*point| {
+            point.* = try SeekPoint.read(reader);
+            if (previous) |sample_number| {
+                if (point.sample_number != placeholder and point.sample_number <= sample_number)
+                    return error.InvalidSeekPointOrder;
+            }
+            previous = point.sample_number;
+        }
         return .{ .points = points };
     }
 
@@ -717,6 +736,46 @@ test "SeekTable.read parses seek points" {
     try std.testing.expectEqual(@as(u64, 1), table.points[0].sample_number);
     try std.testing.expectEqual(@as(u64, 2), table.points[0].stream_offset);
     try std.testing.expectEqual(@as(u16, 4096), table.points[0].frame_samples);
+}
+
+/// Builds a SEEKTABLE block body with the given sample numbers. The other fields
+/// of every point are zero.
+fn testSeekTableBody(comptime sample_numbers: []const u64) [sample_numbers.len * SeekTable.point_size]u8 {
+    var body: [sample_numbers.len * SeekTable.point_size]u8 = @splat(0);
+    for (sample_numbers, 0..) |sample_number, i| {
+        std.mem.writeInt(u64, body[i * SeekTable.point_size ..][0..8], sample_number, .big);
+    }
+    return body;
+}
+
+test "SeekTable.read accepts ascending points followed by placeholders" {
+    const placeholder = std.math.maxInt(u64);
+    const body = comptime testSeekTableBody(&.{ 0, 4096, 8192, placeholder, placeholder });
+    var reader: std.Io.Reader = .fixed(&body);
+    const table = try SeekTable.read(&reader, std.testing.allocator, body.len);
+    defer table.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 5), table.points.len);
+    try std.testing.expectEqual(@as(u64, 8192), table.points[2].sample_number);
+    try std.testing.expectEqual(@as(u64, placeholder), table.points[4].sample_number);
+}
+
+test "SeekTable.read rejects points in descending order" {
+    const body = comptime testSeekTableBody(&.{ 4096, 0 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
+}
+
+test "SeekTable.read rejects a repeated sample number" {
+    const body = comptime testSeekTableBody(&.{ 0, 4096, 4096 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
+}
+
+test "SeekTable.read rejects a point after a placeholder" {
+    const body = comptime testSeekTableBody(&.{ 0, std.math.maxInt(u64), 4096 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
 }
 
 test "VorbisComment.read parses the vendor string and comments" {
