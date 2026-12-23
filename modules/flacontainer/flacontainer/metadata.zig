@@ -333,6 +333,14 @@ pub const VorbisComment = struct {
     }
 };
 
+/// Reads `count` reserved bytes of a CUESHEET, which must all be zero (RFC 9639
+/// Section 8.7).
+fn readReservedBytes(reader: *std.Io.Reader, count: usize) (std.Io.Reader.Error || error{InvalidCueSheet})!void {
+    for (0..count) |_| {
+        if (try reader.takeByte() != 0) return error.InvalidCueSheet;
+    }
+}
+
 /// A single index point of a CUESHEET track (RFC 9639 Section 8.7).
 pub const CueSheetIndex = struct {
     /// Offset in samples, relative to the track offset, of the index point.
@@ -340,11 +348,17 @@ pub const CueSheetIndex = struct {
     /// The track index point number.
     number: u8,
 
+    /// Errors returned by `read`.
+    pub const ReadError = std.Io.Reader.Error || error{
+        /// A reserved bit is not zero (RFC 9639 Section 8.7.1.1).
+        InvalidCueSheet,
+    };
+
     /// Reads one index point (RFC 9639 Section 8.7.1.1) from `reader`.
-    pub fn read(reader: *std.Io.Reader) std.Io.Reader.Error!CueSheetIndex {
+    pub fn read(reader: *std.Io.Reader) ReadError!CueSheetIndex {
         const offset = try reader.takeInt(u64, .big);
         const number = try reader.takeByte();
-        try reader.discardAll(3); // reserved
+        try readReservedBytes(reader, 3);
         return .{ .offset = offset, .number = number };
     }
 };
@@ -368,16 +382,20 @@ pub const CueSheetTrack = struct {
     indices: []CueSheetIndex,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error;
+    pub const ReadError = CueSheetIndex.ReadError || std.mem.Allocator.Error;
 
     /// Reads one track (RFC 9639 Section 8.7.1), with its index points, from
     /// `reader`. The returned value owns `indices` and must be freed with `deinit`.
+    ///
+    /// A reserved bit that is not zero is an error. The other rules for a track
+    /// depend on its place in the CUESHEET, so `CueSheet.read` checks them.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!CueSheetTrack {
         const offset = try reader.takeInt(u64, .big);
         const number = try reader.takeByte();
         const isrc = (try reader.takeArray(12)).*;
         const flags = try reader.takeByte();
-        try reader.discardAll(13); // reserved
+        if (flags & 0x3f != 0) return error.InvalidCueSheet; // reserved
+        try readReservedBytes(reader, 13);
         const index_count = try reader.takeByte();
 
         const indices = try allocator.alloc(CueSheetIndex, index_count);
@@ -413,16 +431,25 @@ pub const CueSheet = struct {
     tracks: []CueSheetTrack,
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error;
+    pub const ReadError = CueSheetTrack.ReadError || error{
+        /// The CUESHEET breaks a rule of RFC 9639 Section 8.7.
+        InvalidCueSheet,
+    };
 
     /// Reads a CUESHEET block body from `reader`.
     /// The returned value owns `tracks` (and each track's index points) and
     /// must be freed with `deinit`.
+    ///
+    /// The requirements of RFC 9639 Section 8.7 on the tracks, the index
+    /// points, and the reserved bits are checked, those for CD-DA only if the
+    /// CD-DA flag is set. The media catalog number, the ISRCs, and the number of
+    /// lead-in samples are not checked.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!CueSheet {
         const media_catalog_number = (try reader.takeArray(128)).*;
         const lead_in_samples = try reader.takeInt(u64, .big);
         const flags = try reader.takeByte();
-        try reader.discardAll(258); // reserved
+        if (flags & 0x7f != 0) return error.InvalidCueSheet; // reserved
+        try readReservedBytes(reader, 258);
         const track_count = try reader.takeByte();
 
         const tracks = try allocator.alloc(CueSheetTrack, track_count);
@@ -434,6 +461,7 @@ pub const CueSheet = struct {
         while (filled < track_count) : (filled += 1) {
             tracks[filled] = try CueSheetTrack.read(reader, allocator);
         }
+        try checkTracks(tracks, (flags & 0x80) != 0);
 
         return .{
             .media_catalog_number = media_catalog_number,
@@ -441,6 +469,43 @@ pub const CueSheet = struct {
             .is_cd = (flags & 0x80) != 0,
             .tracks = tracks,
         };
+    }
+
+    /// Checks the rules for the tracks of a CUESHEET (RFC 9639 Sections 8.7,
+    /// 8.7.1, and 8.7.1.1). The limit of 100 tracks for CD-DA needs no check of
+    /// its own, since only 100 track numbers are valid and they must be unique.
+    fn checkTracks(tracks: []const CueSheetTrack, is_cd: bool) error{InvalidCueSheet}!void {
+        // The lead-out track is mandatory and always the last one.
+        if (tracks.len == 0) return error.InvalidCueSheet;
+        const lead_out_number: u8 = if (is_cd) 170 else 255;
+
+        var seen: std.StaticBitSet(256) = .empty;
+        for (tracks, 0..) |track, i| {
+            const is_lead_out = i == tracks.len - 1;
+            if (is_lead_out) {
+                if (track.number != lead_out_number) return error.InvalidCueSheet;
+                if (track.indices.len != 0) return error.InvalidCueSheet;
+            } else {
+                // Number 0 is reserved for the lead-in.
+                if (track.number == 0) return error.InvalidCueSheet;
+                if (is_cd and track.number > 99) return error.InvalidCueSheet;
+                if (track.indices.len == 0) return error.InvalidCueSheet;
+            }
+            if (seen.isSet(track.number)) return error.InvalidCueSheet;
+            seen.set(track.number);
+
+            // A CD-DA sector holds 588 samples.
+            if (is_cd and track.offset % 588 != 0) return error.InvalidCueSheet;
+            if (is_cd and track.indices.len > 100) return error.InvalidCueSheet;
+            for (track.indices, 0..) |index, j| {
+                if (is_cd and index.offset % 588 != 0) return error.InvalidCueSheet;
+                if (j == 0) {
+                    if (index.number > 1) return error.InvalidCueSheet;
+                } else if (index.number != @as(u16, track.indices[j - 1].number) + 1) {
+                    return error.InvalidCueSheet;
+                }
+            }
+        }
     }
 
     /// Frees `tracks` and every track's index points. `allocator` must be the
@@ -765,7 +830,7 @@ test "CueSheet.read parses a track with one index point" {
         @as([7]u8, @splat(0)) ++ [_]u8{0} ++ // lead-in samples
         [_]u8{0x80} ++ // flags: is_cd
         @as([258]u8, @splat(0)) ++ // reserved
-        [_]u8{1} ++ // track count
+        [_]u8{2} ++ // track count
         // track
         @as([7]u8, @splat(0)) ++ [_]u8{0} ++ // track offset
         [_]u8{1} ++ // track number
@@ -775,18 +840,176 @@ test "CueSheet.read parses a track with one index point" {
         [_]u8{1} ++ // index point count
         @as([7]u8, @splat(0)) ++ [_]u8{0} ++ // index offset
         [_]u8{1} ++ // index number
-        @as([3]u8, @splat(0)) // reserved
+        @as([3]u8, @splat(0)) ++ // reserved
+        // lead-out track
+        @as([8]u8, @splat(0)) ++ // track offset
+        [_]u8{170} ++ // track number
+        @as([27]u8, @splat(0)) // ISRC, flags, reserved, and index point count
     ));
     const cue_sheet = try CueSheet.read(&reader, std.testing.allocator);
     defer cue_sheet.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(true, cue_sheet.is_cd);
-    try std.testing.expectEqual(@as(usize, 1), cue_sheet.tracks.len);
+    try std.testing.expectEqual(@as(usize, 2), cue_sheet.tracks.len);
     try std.testing.expectEqual(@as(u8, 1), cue_sheet.tracks[0].number);
     try std.testing.expectEqual(true, cue_sheet.tracks[0].is_audio);
     try std.testing.expectEqual(false, cue_sheet.tracks[0].pre_emphasis);
     try std.testing.expectEqual(@as(usize, 1), cue_sheet.tracks[0].indices.len);
     try std.testing.expectEqual(@as(u8, 1), cue_sheet.tracks[0].indices[0].number);
+}
+
+/// A track of a CUESHEET body built by `testCueSheet`, for tests only.
+const TestTrack = struct {
+    offset: u64 = 0,
+    number: u8,
+    indices: []const CueSheetIndex = &.{},
+};
+
+/// Writes a CUESHEET block body into `buffer`, for tests only.
+fn testCueSheet(buffer: []u8, is_cd: bool, tracks: []const TestTrack) ![]u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    try writer.splatByteAll(0, 128 + 8); // media catalog number, lead-in
+    try writer.writeByte(if (is_cd) 0x80 else 0);
+    try writer.splatByteAll(0, 258); // reserved
+    try writer.writeByte(@intCast(tracks.len));
+    for (tracks) |track| {
+        try writer.writeInt(u64, track.offset, .big);
+        try writer.writeByte(track.number);
+        try writer.splatByteAll(0, 12 + 1 + 13); // ISRC, flags, reserved
+        try writer.writeByte(@intCast(track.indices.len));
+        for (track.indices) |index| {
+            try writer.writeInt(u64, index.offset, .big);
+            try writer.writeByte(index.number);
+            try writer.splatByteAll(0, 3); // reserved
+        }
+    }
+    return writer.buffered();
+}
+
+/// Expects `CueSheet.read` to reject `tracks`, for tests only.
+fn expectCueSheetRejected(is_cd: bool, tracks: []const TestTrack) !void {
+    var buffer: [8192]u8 = undefined;
+    var reader: std.Io.Reader = .fixed(try testCueSheet(&buffer, is_cd, tracks));
+    try std.testing.expectError(error.InvalidCueSheet, CueSheet.read(&reader, std.testing.allocator));
+}
+
+/// Expects `CueSheet.read` to accept `tracks`, for tests only.
+fn expectCueSheetAccepted(is_cd: bool, tracks: []const TestTrack) !void {
+    var buffer: [8192]u8 = undefined;
+    var reader: std.Io.Reader = .fixed(try testCueSheet(&buffer, is_cd, tracks));
+    const cue_sheet = try CueSheet.read(&reader, std.testing.allocator);
+    defer cue_sheet.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tracks.len, cue_sheet.tracks.len);
+}
+
+/// One index point with number 1, for tests only.
+const test_indices = [_]CueSheetIndex{.{ .offset = 0, .number = 1 }};
+
+/// `count` tracks numbered from 1, followed by the CD-DA lead-out track, for
+/// tests only.
+fn testCdTracks(comptime count: u8) [count + 1]TestTrack {
+    var tracks: [count + 1]TestTrack = undefined;
+    for (tracks[0..count], 1..) |*track, number| track.* = .{ .number = @intCast(number), .indices = &test_indices };
+    tracks[count] = .{ .number = 170 };
+    return tracks;
+}
+
+/// `count` index points numbered from 0, for tests only.
+fn testIndexPoints(comptime count: u8) [count]CueSheetIndex {
+    var indices: [count]CueSheetIndex = undefined;
+    for (&indices, 0..) |*index, number| index.* = .{ .offset = number * 588, .number = @intCast(number) };
+    return indices;
+}
+
+test "CueSheet.read rejects a CUESHEET without tracks" {
+    try expectCueSheetRejected(false, &.{});
+    try expectCueSheetRejected(true, &.{});
+}
+
+test "CueSheet.read requires the lead-out track to be last" {
+    try expectCueSheetAccepted(true, &.{.{ .number = 170 }});
+    try expectCueSheetAccepted(false, &.{.{ .number = 255 }});
+    // The lead-out number of the other kind of cuesheet.
+    try expectCueSheetRejected(true, &.{.{ .number = 255 }});
+    try expectCueSheetRejected(false, &.{.{ .number = 170 }});
+    // No lead-out track.
+    try expectCueSheetRejected(false, &.{.{ .number = 1, .indices = &test_indices }});
+}
+
+test "CueSheet.read rejects forbidden and repeated track numbers" {
+    const lead_out: TestTrack = .{ .number = 255 };
+    try expectCueSheetRejected(false, &.{ .{ .number = 0, .indices = &test_indices }, lead_out });
+    try expectCueSheetRejected(false, &.{
+        .{ .number = 1, .indices = &test_indices },
+        .{ .number = 1, .indices = &test_indices },
+        lead_out,
+    });
+    try expectCueSheetRejected(false, &.{ .{ .number = 255, .indices = &test_indices }, lead_out });
+    // Numbers above 99 are only forbidden for CD-DA.
+    try expectCueSheetAccepted(false, &.{ .{ .number = 100, .indices = &test_indices }, lead_out });
+    try expectCueSheetRejected(true, &.{ .{ .number = 100, .indices = &test_indices }, .{ .number = 170 } });
+}
+
+test "CueSheet.read requires index points on every track but the lead-out" {
+    try expectCueSheetRejected(false, &.{ .{ .number = 1 }, .{ .number = 255 } });
+    try expectCueSheetRejected(false, &.{.{ .number = 255, .indices = &test_indices }});
+}
+
+test "CueSheet.read rejects index point numbers out of sequence" {
+    const lead_out: TestTrack = .{ .number = 255 };
+    try expectCueSheetAccepted(false, &.{ .{ .number = 1, .indices = &.{
+        .{ .offset = 0, .number = 0 },
+        .{ .offset = 1, .number = 1 },
+        .{ .offset = 2, .number = 2 },
+    } }, lead_out });
+    // The first number is neither 0 nor 1.
+    try expectCueSheetRejected(false, &.{ .{ .number = 1, .indices = &.{.{ .offset = 0, .number = 2 }} }, lead_out });
+    // A skipped and a repeated number.
+    try expectCueSheetRejected(false, &.{ .{ .number = 1, .indices = &.{
+        .{ .offset = 0, .number = 1 },
+        .{ .offset = 1, .number = 3 },
+    } }, lead_out });
+    try expectCueSheetRejected(false, &.{ .{ .number = 1, .indices = &.{
+        .{ .offset = 0, .number = 1 },
+        .{ .offset = 1, .number = 1 },
+    } }, lead_out });
+}
+
+test "CueSheet.read limits the number of tracks and index points of CD-DA" {
+    try expectCueSheetAccepted(true, &testCdTracks(99));
+    // 101 tracks, one of which cannot have a number in the 1-99 range.
+    try expectCueSheetRejected(true, &testCdTracks(100));
+
+    const lead_out: TestTrack = .{ .number = 170 };
+    try expectCueSheetAccepted(true, &.{ .{ .number = 1, .indices = &testIndexPoints(100) }, lead_out });
+    try expectCueSheetRejected(true, &.{ .{ .number = 1, .indices = &testIndexPoints(101) }, lead_out });
+    try expectCueSheetAccepted(false, &.{ .{ .number = 1, .indices = &testIndexPoints(101) }, .{ .number = 255 } });
+}
+
+test "CueSheet.read requires CD-DA offsets on a sector boundary" {
+    const off_boundary = [_]CueSheetIndex{.{ .offset = 587, .number = 1 }};
+    try expectCueSheetRejected(true, &.{ .{ .offset = 587, .number = 1, .indices = &test_indices }, .{ .number = 170 } });
+    try expectCueSheetRejected(true, &.{.{ .offset = 589, .number = 170 }});
+    try expectCueSheetRejected(true, &.{ .{ .number = 1, .indices = &off_boundary }, .{ .number = 170 } });
+    try expectCueSheetAccepted(false, &.{ .{ .offset = 587, .number = 1, .indices = &off_boundary }, .{ .number = 255 } });
+}
+
+test "CueSheet.read rejects non-zero reserved bits" {
+    var buffer: [8192]u8 = undefined;
+    const body = try testCueSheet(&buffer, false, &.{ .{ .number = 1, .indices = &test_indices }, .{ .number = 255 } });
+    // The first and last reserved bit or byte of the CUESHEET, of the first
+    // track, and of its index point.
+    for ([_]struct { usize, u8 }{
+        .{ 136, 0x40 }, .{ 136, 0x01 }, .{ 137, 0x80 }, .{ 394, 0x01 },
+        .{ 417, 0x20 }, .{ 417, 0x01 }, .{ 418, 0x80 }, .{ 430, 0x01 },
+        .{ 441, 0x80 }, .{ 443, 0x01 },
+    }) |case| {
+        const offset, const bit = case;
+        body[offset] ^= bit;
+        defer body[offset] ^= bit;
+        var reader: std.Io.Reader = .fixed(body);
+        try std.testing.expectError(error.InvalidCueSheet, CueSheet.read(&reader, std.testing.allocator));
+    }
 }
 
 test "Picture.read parses metadata and owns its buffers" {
