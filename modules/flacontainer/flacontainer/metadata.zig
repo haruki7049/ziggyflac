@@ -1,5 +1,6 @@
 const std = @import("std");
 const reader_buffer = @import("./reader_buffer.zig");
+const block_field = @import("./block_field.zig");
 
 /// The metadata block type, stored in the low 7 bits of a metadata block
 /// header's first byte (RFC 9639 Section 8.1).
@@ -344,8 +345,8 @@ pub const VorbisComment = struct {
 
     /// Errors returned by `read`.
     pub const ReadError = std.Io.Reader.ReadAllocError || error{
-        /// The lengths and the field count in the block add up to more than a
-        /// metadata block can hold (RFC 9639 Section 8.1).
+        /// The lengths and the field count in the block add up to more than
+        /// the block can hold (RFC 9639 Section 8.6).
         InvalidBlockLength,
         /// A field name has a byte outside 0x20-0x7E (RFC 9639 Section 8.6).
         InvalidCommentFieldName,
@@ -358,9 +359,13 @@ pub const VorbisComment = struct {
     /// block are little-endian. The returned value owns `vendor` and
     /// `comments` and must be freed with `deinit`.
     ///
-    /// The block length is not passed in, so the lengths and the field count
-    /// are checked against the largest length a block header can declare
-    /// before any memory is allocated for them (RFC 9639 Section 11).
+    /// The lengths and the field count are checked against the size of the
+    /// block before any memory is allocated for them (RFC 9639 Section 11).
+    /// That size is what is left of the limit if `reader` is a
+    /// `std.Io.Reader.Limited`, as the one `Stream.read` passes is, and the
+    /// largest length a block header can declare otherwise. Each string grows
+    /// as its bytes arrive, so a length that the input does not back up
+    /// allocates little.
     ///
     /// The name of a field is everything before its first `=`, or the whole
     /// field if it has none.
@@ -371,7 +376,7 @@ pub const VorbisComment = struct {
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!VorbisComment {
         try reader_buffer.check(reader, 4);
         // Bytes of the block body that are not accounted for yet.
-        var remaining: u32 = std.math.maxInt(u24);
+        var remaining: u32 = block_field.bytesLeft(reader, std.math.maxInt(u24));
 
         const vendor = try readString(reader, allocator, &remaining);
         errdefer allocator.free(vendor);
@@ -415,7 +420,7 @@ pub const VorbisComment = struct {
         const left = std.math.sub(u32, remaining.*, 4) catch return error.InvalidBlockLength;
         if (length > left) return error.InvalidBlockLength;
         remaining.* = left - length;
-        return reader.readAlloc(allocator, length);
+        return block_field.readAlloc(reader, allocator, length);
     }
 
     /// Frees `vendor` and `comments`. `allocator` must be the one passed to `read`.
@@ -676,8 +681,9 @@ pub const Picture = struct {
 
     /// Errors returned by `read`.
     pub const ReadError = std.Io.Reader.ReadAllocError || error{
-        /// The media type, description and data lengths call for more bytes
-        /// than a metadata block can hold (RFC 9639 Section 8.8).
+        /// The block is too small for its eight 4-byte fields, or the media
+        /// type, description and data lengths call for more bytes than it can
+        /// hold (RFC 9639 Section 8.8).
         InvalidBlockLength,
         /// The buffer of the reader is too small (see `read`).
         ReaderBufferTooSmall,
@@ -687,9 +693,12 @@ pub const Picture = struct {
     /// The returned value owns `mime_type`, `description`, and `data`, and
     /// must be freed with `deinit`.
     ///
-    /// The block length is not passed in, so the lengths are checked against
-    /// the largest length a block header can declare before any memory is
-    /// allocated for them (RFC 9639 Section 11).
+    /// The lengths are checked against the size of the block before any memory
+    /// is allocated for them (RFC 9639 Section 11). That size is what is left
+    /// of the limit if `reader` is a `std.Io.Reader.Limited`, as the one
+    /// `Stream.read` passes is, and the largest length a block header can
+    /// declare otherwise. Each field grows as its bytes arrive, so a length
+    /// that the input does not back up allocates little.
     ///
     /// The buffer of `reader` must hold at least 4 bytes, or
     /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
@@ -697,8 +706,9 @@ pub const Picture = struct {
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Picture {
         try reader_buffer.check(reader, 4);
         // Bytes of the block body left for the three variable-length fields:
-        // the largest block, less its eight 4-byte fields.
-        var remaining: u32 = std.math.maxInt(u24) - 8 * 4;
+        // the block, less its eight 4-byte fields.
+        const body = block_field.bytesLeft(reader, std.math.maxInt(u24));
+        var remaining = std.math.sub(u32, body, 8 * 4) catch return error.InvalidBlockLength;
 
         const picture_type: PictureType = @fromBackingInt(@intCast(try reader.takeInt(u32, .big)));
 
@@ -733,7 +743,7 @@ pub const Picture = struct {
         const length = try reader.takeInt(u32, .big);
         if (length > remaining.*) return error.InvalidBlockLength;
         remaining.* -= length;
-        return reader.readAlloc(allocator, length);
+        return block_field.readAlloc(reader, allocator, length);
     }
 
     /// Frees `mime_type`, `description`, and `data`. `allocator` must be the one
@@ -1225,6 +1235,19 @@ test "Picture.read parses metadata and owns its buffers" {
     try std.testing.expectEqual(@as(u32, 1), picture.width);
     try std.testing.expectEqual(@as(u32, 8), picture.depth);
     try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb }, picture.data);
+}
+
+test "Picture.read reads a field that takes more than one step" {
+    // The picture type, two empty strings, four zero fields, and 10000 bytes.
+    const fields = [_]u8{ 0, 0, 0, 3 } ++ @as([24]u8, @splat(0)) ++ [_]u8{ 0, 0, 0x27, 0x10 };
+    var bytes: [fields.len + 10_000]u8 = undefined;
+    bytes[0..fields.len].* = fields;
+    for (bytes[fields.len..], 0..) |*byte, i| byte.* = @truncate(i);
+    var reader: std.Io.Reader = .fixed(&bytes);
+
+    const picture = try Picture.read(&reader, std.testing.allocator);
+    defer picture.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, bytes[fields.len..], picture.data);
 }
 
 /// Expects `Picture.read` to reject `bytes` without allocating anything, for
