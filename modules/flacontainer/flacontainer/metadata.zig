@@ -175,11 +175,25 @@ pub const StreamInfo = struct {
 };
 
 /// The PADDING metadata block (RFC 9639 Section 8.3): `length` bytes of
-/// unused space, whose contents carry no meaning.
+/// unused space, every bit of which is zero.
 pub const Padding = struct {
-    /// Discards a PADDING block body of `length` bytes from `reader`.
-    pub fn skip(reader: *std.Io.Reader, length: u24) std.Io.Reader.Error!void {
-        try reader.discardAll(length);
+    /// Errors returned by `skip`.
+    pub const ReadError = std.Io.Reader.Error || error{
+        /// A byte of the block body is not zero.
+        InvalidPadding,
+    };
+
+    /// Reads a PADDING block body of `length` bytes from `reader`, checks that
+    /// every byte is zero, and drops it.
+    pub fn skip(reader: *std.Io.Reader, length: u24) ReadError!void {
+        var buffer: [512]u8 = undefined;
+        var remaining: usize = length;
+        while (remaining > 0) {
+            const chunk = buffer[0..@min(remaining, buffer.len)];
+            try reader.readSliceAll(chunk);
+            if (!std.mem.allEqual(u8, chunk, 0)) return error.InvalidPadding;
+            remaining -= chunk.len;
+        }
     }
 };
 
@@ -721,9 +735,15 @@ test "StreamInfo.read rejects a truncated stream" {
 }
 
 test "Padding.skip discards the block body" {
-    var reader: std.Io.Reader = .fixed(&(@as([5]u8, @splat(0xff)) ++ [_]u8{'X'}));
-    try Padding.skip(&reader, 5);
+    var reader: std.Io.Reader = .fixed(&(@as([600]u8, @splat(0)) ++ [_]u8{'X'}));
+    try Padding.skip(&reader, 600);
     try std.testing.expectEqual(@as(u8, 'X'), try reader.takeByte());
+}
+
+test "Padding.skip rejects a byte that is not zero" {
+    // The non-zero byte is the last one, past the first chunk that `skip` reads.
+    var reader: std.Io.Reader = .fixed(&(@as([599]u8, @splat(0)) ++ [_]u8{0x01}));
+    try std.testing.expectError(error.InvalidPadding, Padding.skip(&reader, 600));
 }
 
 test "Application.read parses the id and owns the data" {
