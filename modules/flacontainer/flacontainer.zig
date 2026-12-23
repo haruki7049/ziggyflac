@@ -478,6 +478,46 @@ test "Stream.read reports a stream that ends inside a block as EndOfStream" {
     try expectReadError(error.EndOfStream, bytes);
 }
 
+/// Bodies whose named length field is 0x00ffff00, far more than the block
+/// holds, with the number of allocations made before that field, for tests only.
+const oversized_fields = struct {
+    const Case = struct { block_type: metadata.BlockHeader, body: []const u8, allocations: usize };
+
+    const cases = [_]Case{
+        // Vendor string length.
+        .{ .block_type = .vorbis_comment, .body = "\x00\xff\xff\x00" ++ @as([4]u8, @splat(0)), .allocations = 0 },
+        // Length of the only comment, after the vendor string "x".
+        .{ .block_type = .vorbis_comment, .body = "\x01\x00\x00\x00x" ++ "\x01\x00\x00\x00" ++ "\x00\xff\xff\x00", .allocations = 1 },
+        // Media type length.
+        .{ .block_type = .picture, .body = "\x00\x00\x00\x03" ++ "\x00\xff\xff\x00" ++ @as([24]u8, @splat(0)), .allocations = 0 },
+        // Description length, after the media type "a".
+        .{ .block_type = .picture, .body = "\x00\x00\x00\x03" ++ "\x00\x00\x00\x01a" ++ "\x00\xff\xff\x00" ++ @as([20]u8, @splat(0)), .allocations = 1 },
+        // Picture data length, after two empty strings and four zero fields.
+        .{ .block_type = .picture, .body = "\x00\x00\x00\x03" ++ @as([24]u8, @splat(0)) ++ "\x00\xff\xff\x00", .allocations = 0 },
+    };
+};
+
+test "Stream.read rejects a field longer than its block before allocating for it" {
+    inline for (oversized_fields.cases) |case| {
+        const bytes = comptime test_stream_start ++ testBlock(true, case.block_type, case.body.len, case.body);
+        var reader: std.Io.Reader = .fixed(bytes);
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = case.allocations });
+        try std.testing.expectError(error.InvalidBlockLength, Stream.read(&reader, failing.allocator()));
+    }
+}
+
+test "Stream.read allocates little for a long block that the input does not back up" {
+    inline for (oversized_fields.cases) |case| {
+        // The block header declares the largest length, so the field fits in the
+        // block, but the input ends right after the field.
+        const bytes = test_stream_start ++ [_]u8{ 0x80 | @as(u8, @backingInt(case.block_type)), 0xff, 0xff, 0xff } ++ case.body;
+        var reader: std.Io.Reader = .fixed(bytes);
+        var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        try std.testing.expectError(error.EndOfStream, Stream.read(&reader, counting.allocator()));
+        try std.testing.expect(counting.allocated_bytes < 64 * 1024);
+    }
+}
+
 test "Stream.read parses a small sample FLAC stream end-to-end" {
     // STREAMINFO body: 44100 Hz, 2 channels, 16 bits per sample.
     const stream_info_body = [_]u8{
