@@ -264,8 +264,8 @@ pub const SeekTable = struct {
 };
 
 /// The VORBIS_COMMENT metadata block (RFC 9639 Section 8.6): a vendor string
-/// and a list of `NAME=VALUE` comment fields, all UTF-8 and not validated by
-/// `read`.
+/// and a list of `NAME=VALUE` comment fields, all UTF-8. `read` checks the field
+/// names only, not that the strings are valid UTF-8.
 pub const VorbisComment = struct {
     /// Vendor string, owned by this `VorbisComment` and freed by `deinit`.
     vendor: []u8,
@@ -277,6 +277,8 @@ pub const VorbisComment = struct {
         /// The lengths and the field count in the block add up to more than a
         /// metadata block can hold (RFC 9639 Section 8.1).
         InvalidBlockLength,
+        /// A field name has a byte outside 0x20-0x7E (RFC 9639 Section 8.6).
+        InvalidCommentFieldName,
     };
 
     /// Reads a VORBIS_COMMENT block body from `reader` (RFC 9639 Section 8.6).
@@ -287,6 +289,9 @@ pub const VorbisComment = struct {
     /// The block length is not passed in, so the lengths and the field count
     /// are checked against the largest length a block header can declare
     /// before any memory is allocated for them (RFC 9639 Section 11).
+    ///
+    /// The name of a field is everything before its first `=`, or the whole
+    /// field if it has none.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!VorbisComment {
         // Bytes of the block body that are not accounted for yet.
         var remaining: u32 = std.math.maxInt(u24);
@@ -309,10 +314,21 @@ pub const VorbisComment = struct {
         for (0..comment_count) |_| {
             const comment = try readString(reader, allocator, &remaining);
             errdefer allocator.free(comment);
+            try checkFieldName(comment);
             try comments.append(allocator, comment);
         }
 
         return .{ .vendor = vendor, .comments = try comments.toOwnedSlice(allocator) };
+    }
+
+    /// Checks that the name of `field` only has the characters U+0020 through
+    /// U+007E (RFC 9639 Section 8.6). The name ends before the first `=`, so it
+    /// cannot contain one.
+    fn checkFieldName(field: []const u8) error{InvalidCommentFieldName}!void {
+        for (field) |byte| {
+            if (byte == '=') return;
+            if (byte < 0x20 or byte > 0x7e) return error.InvalidCommentFieldName;
+        }
     }
 
     /// Reads a 32-bit little-endian length and the string that follows it, and
@@ -733,6 +749,36 @@ test "VorbisComment.read parses the vendor string and comments" {
     try std.testing.expectEqualStrings("test", comment.vendor);
     try std.testing.expectEqual(@as(usize, 1), comment.comments.len);
     try std.testing.expectEqualStrings("TITLE=x", comment.comments[0]);
+}
+
+test "VorbisComment.read rejects a field name outside 0x20-0x7E" {
+    const names = [_][]const u8{ "\xff\xfe\xfd", "TI\x1fTLE=x", "TITLE\x7f=x", "T\xc3\x8fTLE=x", "\x00=x" };
+    for (names) |field| {
+        var buffer: [32]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(testCommentBody(&buffer, field));
+        try std.testing.expectError(error.InvalidCommentFieldName, VorbisComment.read(&reader, std.testing.allocator));
+    }
+}
+
+test "VorbisComment.read accepts any field contents and the bounds of the name range" {
+    const fields = [_][]const u8{ " ~=x", "TITLE=a=b", "TITLE=\xc3\xa9\n\x00", "=x", "TITLE", "" };
+    for (fields) |field| {
+        var buffer: [32]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(testCommentBody(&buffer, field));
+        const comment = try VorbisComment.read(&reader, std.testing.allocator);
+        defer comment.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(field, comment.comments[0]);
+    }
+}
+
+/// Writes a VORBIS_COMMENT body with an empty vendor string and the single
+/// comment `field` into `buffer`, and returns it.
+fn testCommentBody(buffer: []u8, field: []const u8) []const u8 {
+    @memset(buffer[0..4], 0);
+    std.mem.writeInt(u32, buffer[4..8], 1, .little);
+    std.mem.writeInt(u32, buffer[8..12], @intCast(field.len), .little);
+    @memcpy(buffer[12..][0..field.len], field);
+    return buffer[0 .. 12 + field.len];
 }
 
 test "VorbisComment.read rejects a comment count that no block can hold" {
