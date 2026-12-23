@@ -427,3 +427,46 @@ test "Decoder accepts a seek table written by flac, with placeholders" {
 
     try checkDecoder(bytes, samples);
 }
+
+test "Decoder accepts a file written by flac, at every bit depth" {
+    try requireFlac();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // `flac` writes the bit depth into the frame headers where a code exists,
+    // and refers to STREAMINFO otherwise, so this covers both. `--lax` is needed
+    // for the bit depths outside the streamable subset.
+    for (4..33) |bits_per_sample| {
+        const case: Case = .{ .bits_per_sample = @intCast(bits_per_sample) };
+        const samples = try generateSamples(allocator, case);
+        defer freeSamples(allocator, samples);
+
+        var encoded: std.Io.Writer.Allocating = .init(allocator);
+        defer encoded.deinit();
+        try encoder.encode(allocator, &encoded.writer, @ptrCast(samples), .{
+            .sample_rate = case.sample_rate,
+            .bits_per_sample = case.bits_per_sample,
+            .block_size = case.block_size,
+            .subframe_mode = case.subframe_mode,
+            .stream_info_mode = case.stream_info_mode,
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
+
+        const result = try std.process.run(allocator, io, .{
+            .argv = &.{ "flac", "--silent", "--force", "--lax", "--output-name=out.flac", "in.flac" },
+            .cwd = .{ .dir = tmp.dir },
+        });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (!result.term.success()) {
+            std.debug.print("flac could not encode {} bits ({any}): {s}\n", .{ bits_per_sample, result.term, result.stderr });
+            return error.FlacFailed;
+        }
+        const bytes = try tmp.dir.readFileAlloc(io, "out.flac", allocator, .unlimited);
+        defer allocator.free(bytes);
+
+        try checkDecoder(bytes, samples);
+    }
+}
