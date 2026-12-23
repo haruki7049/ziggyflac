@@ -55,6 +55,9 @@ pub const Decoder = struct {
     /// Whether a frame below STREAMINFO's minimum block size was decoded,
     /// which only the last frame of a stream may be.
     short_frame_decoded: bool = false,
+    /// The blocking strategy of the first frame, or `null` before it has been
+    /// read. Every later frame must have the same one.
+    blocking_strategy: ?flacontainer.audio.BlockingStrategy = null,
     /// The number of frames decoded so far.
     frames_decoded: u64 = 0,
 
@@ -67,6 +70,9 @@ pub const Decoder = struct {
         /// STREAMINFO declares (RFC 9639 Section 8.2), for example because
         /// the stream was cut at a frame boundary.
         SampleCountMismatch,
+        /// A frame's blocking strategy bit differed from the first frame's.
+        /// The bit must not change during a stream (RFC 9639 Section 9.1).
+        BlockingStrategyChanged,
         /// A frame's coded number is not the number of frames (fixed block
         /// size) or interchannel samples (variable block size) preceding it
         /// (RFC 9639 Section 9.1.5), for example because frames are missing,
@@ -99,6 +105,9 @@ pub const Decoder = struct {
     /// `null` at the end of the stream. A truncated frame or a CRC mismatch is
     /// an error. After an error, no further frame can be read.
     ///
+    /// Returns `error.BlockingStrategyChanged` for a frame whose blocking
+    /// strategy bit differs from the first frame's.
+    ///
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
     /// outside the signed range of the frame's bit depth.
     ///
@@ -128,6 +137,12 @@ pub const Decoder = struct {
             if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
             return null;
         };
+        const blocking_strategy = self.blocking_strategy orelse frame.header.blocking_strategy;
+        if (frame.header.blocking_strategy != blocking_strategy) {
+            frame.deinit(self.allocator);
+            return error.BlockingStrategyChanged;
+        }
+        self.blocking_strategy = blocking_strategy;
         const expected_number = switch (frame.header.blocking_strategy) {
             .fixed => self.frames_decoded,
             .variable => self.samples_decoded,
@@ -618,6 +633,34 @@ test "Decoder reports data after a short last frame as a broken frame" {
     try bytes.appendSlice(std.testing.allocator, "TAG");
 
     try std.testing.expectError(error.InvalidSyncCode, testing.collect(std.testing.allocator, bytes.items));
+}
+
+test "Decoder rejects a stream that changes its blocking strategy" {
+    const block: [16]i64 = @splat(0);
+    // The coded number of the second frame is the one its own strategy asks
+    // for: the sample number 16, or the frame number 1.
+    const cases = [_]struct {
+        first: flacontainer.audio.BlockingStrategy,
+        second: flacontainer.audio.BlockingStrategy,
+        coded_number: u36,
+    }{
+        .{ .first = .fixed, .second = .variable, .coded_number = 16 },
+        .{ .first = .variable, .second = .fixed, .coded_number = 1 },
+    };
+    for (cases) |case| {
+        var bytes = try testStreamStart(1);
+        defer bytes.deinit(std.testing.allocator);
+        try appendNumberedFrame(&bytes, case.first, 0, .{ .independent = 1 }, &.{&block});
+        try appendNumberedFrame(&bytes, case.second, case.coded_number, .{ .independent = 1 }, &.{&block});
+
+        var reader: std.Io.Reader = .fixed(bytes.items);
+        var decoder = try Decoder.init(std.testing.allocator, &reader);
+        defer decoder.deinit();
+
+        const frame = (try decoder.next()).?;
+        frame.deinit(std.testing.allocator);
+        try std.testing.expectError(error.BlockingStrategyChanged, decoder.next());
+    }
 }
 
 /// Reads `bytes` as interleaved little-endian `SampleType`-wide PCM and
