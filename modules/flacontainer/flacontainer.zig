@@ -86,8 +86,9 @@ fn skipLeadingId3v2Tag(reader: *std.Io.Reader) std.Io.Reader.Error!void {
 /// Everything a FLAC stream holds before its audio frames: the mandatory
 /// STREAMINFO metadata block, and every APPLICATION, SEEKTABLE,
 /// VORBIS_COMMENT, CUESHEET, and PICTURE block (RFC 9639 Sections 8.4-8.8).
-/// PADDING blocks (Section 8.3) are skipped and not kept. The audio frames are
-/// not kept either: `nextFrame` reads them one at a time.
+/// PADDING blocks (Section 8.3) are checked to hold only zero bytes and are not
+/// kept. The audio frames are not kept either: `nextFrame` reads them one at a
+/// time.
 pub const Stream = struct {
     /// The STREAMINFO block (RFC 9639 Section 8.2), of which a stream has
     /// exactly one.
@@ -116,6 +117,7 @@ pub const Stream = struct {
     pub const ReadError = ReadMarkerError ||
         metadata.Header.ReadError ||
         metadata.StreamInfo.ReadError ||
+        metadata.Padding.ReadError ||
         metadata.Application.ReadError ||
         metadata.SeekTable.ReadError ||
         metadata.VorbisComment.ReadError ||
@@ -434,6 +436,11 @@ test "Stream.read rejects a block whose length does not match its body" {
     // declare, so this one declares less.
     const short_cue_sheet = comptime test_stream_start ++ testBlock(true, .cue_sheet, 255, &cue_sheet);
     try expectReadError(error.InvalidBlockLength, short_cue_sheet);
+}
+
+test "Stream.read rejects a PADDING block with a byte that is not zero" {
+    const bytes = comptime test_stream_start ++ testBlock(true, .padding, 2, &[_]u8{ 0x01, 0x02 });
+    try expectReadError(error.InvalidPadding, bytes);
 }
 
 test "Stream.read reports a stream that ends inside a block as EndOfStream" {
