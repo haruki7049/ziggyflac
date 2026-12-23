@@ -152,6 +152,7 @@ Any other sample rate or bit depth is written as a reference to STREAMINFO inste
 ## Known limitations
 
 - There is no seeking. SEEKTABLE blocks are parsed, but not used.
+- `ziggyflac.stream.Decoder` cannot decode variable block size streams written before July 2007, such as those of Flake 0.11. They do not set the blocking strategy bit (RFC 9639 Appendix B.1), so they look like fixed block size streams whose STREAMINFO minimum and maximum block sizes differ, and `next` returns `error.BlockingStrategyMismatch`. File 27 in the `subset` folder of the [IETF FLAC test files](https://github.com/ietf-wg-cellar/flac-test-files) is one: the reference `flac` 1.5.0 decodes it, and `flacontainer.Stream` reads its frames.
 - Every metadata block except PADDING, PICTURE included, is held in memory until `deinit`.
 - Ogg FLAC is not supported: only native FLAC streams are read.
 - Metadata blocks of a reserved type (RFC 9639 Section 8.1) are not skipped; they make `Stream.read` fail with `error.InvalidBlockType`.
