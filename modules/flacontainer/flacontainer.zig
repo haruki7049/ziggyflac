@@ -83,6 +83,11 @@ fn skipLeadingId3v2Tag(reader: *std.Io.Reader) std.Io.Reader.Error!void {
     try reader.discardAll(body_len + footer_len);
 }
 
+/// The smallest buffer, in bytes, of a reader passed to `Stream.read`: the
+/// 16-byte MD5 signature of STREAMINFO is the largest field that is read from
+/// that buffer in one piece.
+const min_reader_buffer_len = 16;
+
 /// Everything a FLAC stream holds before its audio frames: the mandatory
 /// STREAMINFO metadata block, and every APPLICATION, SEEKTABLE,
 /// VORBIS_COMMENT, CUESHEET, and PICTURE block (RFC 9639 Sections 8.4-8.8).
@@ -141,6 +146,10 @@ pub const Stream = struct {
             DuplicateVorbisComment,
             /// A second CUESHEET block appeared (RFC 9639 permits at most one).
             DuplicateCueSheet,
+            /// The buffer of the reader holds fewer than 16 bytes, and the
+            /// reader is not a `std.Io.Reader.fixed` one. Nothing has been
+            /// read from it.
+            ReaderBufferTooSmall,
         };
 
     /// Reads the marker (see `readMarker`) and every metadata block from
@@ -148,9 +157,19 @@ pub const Stream = struct {
     /// the same `reader` to read the frames. The STREAMINFO MD5 signature is
     /// stored but not checked against the audio.
     ///
+    /// The buffer of `reader` must hold at least 16 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned. A `std.Io.Reader.fixed` reader
+    /// of any length is accepted, because its buffer holds its whole input.
+    ///
     /// `allocator` backs every returned value, all owned by the returned
     /// `Stream` and freed together by `deinit`.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Stream {
+        // A `std.Io.Reader` asserts that its buffer can hold what is asked for,
+        // so a small one is rejected up front. A `fixed` reader returns
+        // `error.EndOfStream` instead, which is kept for short input.
+        if (reader.buffer.len < min_reader_buffer_len and reader.vtable != std.Io.Reader.fixed("").vtable) {
+            return error.ReaderBufferTooSmall;
+        }
         try readMarker(reader);
 
         var stream_info: ?metadata.StreamInfo = null;
@@ -954,6 +973,37 @@ test "Stream.read stops before the first frame" {
 
     // The frame sync code (RFC 9639 Section 9.1) comes next.
     try std.testing.expectEqual(@as(u8, 0xff), try reader.peekByte());
+}
+
+test "Stream.read rejects a reader whose buffer is under 16 bytes" {
+    const bytes = @embedFile("testdata/tiny.flac");
+    var buffer: [min_reader_buffer_len - 1]u8 = undefined;
+    for (0..min_reader_buffer_len) |len| {
+        var source: std.Io.Reader = .fixed(bytes);
+        var limited = source.limited(.unlimited, buffer[0..len]);
+        try std.testing.expectError(error.ReaderBufferTooSmall, Stream.read(&limited.interface, std.testing.allocator));
+        try std.testing.expectEqual(@as(usize, 0), source.seek);
+    }
+}
+
+test "Stream.read and Stream.nextFrame work with a 16-byte reader buffer" {
+    const bytes = @embedFile("testdata/multiframe.flac");
+    var source: std.Io.Reader = .fixed(bytes);
+    var buffer: [min_reader_buffer_len]u8 = undefined;
+    var limited = source.limited(.unlimited, &buffer);
+
+    const stream = try Stream.read(&limited.interface, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+    const read = try readTestFrames(stream, &limited.interface);
+    defer read.deinit();
+
+    try std.testing.expect(read.frames.len > 0);
+}
+
+test "Stream.read does not require a minimum length of a fixed reader" {
+    try expectReadError(error.EndOfStream, "");
+    try expectReadError(error.EndOfStream, "fLaC");
+    try expectReadError(error.InvalidMarker, "RIFF");
 }
 
 test "Stream.nextFrame keeps returning null at the end of the stream" {
