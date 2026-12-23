@@ -9,6 +9,7 @@
 //! done piece by piece: `writeMarker`, `metadata.Header.write`,
 //! `metadata.StreamInfo.write`, and `audio.Frame.write`.
 const std = @import("std");
+const reader_buffer = @import("./flacontainer/reader_buffer.zig");
 
 /// Constants of the FLAC format.
 pub const constants = struct {
@@ -28,6 +29,8 @@ pub const audio = @import("./flacontainer/audio.zig");
 pub const ReadMarkerError = std.Io.Reader.Error || error{
     /// The stream did not start with the `fLaC` marker (RFC 9639 Section 6).
     InvalidMarker,
+    /// The buffer of the reader is too small (see `readMarker`).
+    ReaderBufferTooSmall,
 };
 
 /// Reads and validates the leading `fLaC` marker (RFC 9639 Section 6) from
@@ -37,7 +40,12 @@ pub const ReadMarkerError = std.Io.Reader.Error || error{
 /// written by taggers unaware of FLAC's container rules); this tolerates
 /// exactly that one case rather than requiring the marker to be literally
 /// the first 4 bytes.
+///
+/// The buffer of `reader` must hold at least 4 bytes, or 10 if the stream
+/// starts with an ID3v2 tag, or `error.ReaderBufferTooSmall` is returned with
+/// nothing consumed. A `std.Io.Reader.fixed` reader of any length is accepted.
 pub fn readMarker(reader: *std.Io.Reader) ReadMarkerError!void {
+    try reader_buffer.check(reader, constants.marker.len);
     try skipLeadingId3v2Tag(reader);
     const bytes = try reader.take(constants.marker.len);
     if (!std.mem.eql(u8, bytes, constants.marker)) return error.InvalidMarker;
@@ -62,13 +70,14 @@ const id3v2_footer_flag: u8 = 0x10;
 /// and a synchsafe size), discards it entirely - header, body, and footer if
 /// present - so a `fLaC` marker following it can still be found. Does
 /// nothing if the next bytes are not "ID3".
-fn skipLeadingId3v2Tag(reader: *std.Io.Reader) std.Io.Reader.Error!void {
+fn skipLeadingId3v2Tag(reader: *std.Io.Reader) (std.Io.Reader.Error || error{ReaderBufferTooSmall})!void {
     const prefix = reader.peek(3) catch |err| switch (err) {
         error.EndOfStream => return,
         else => |e| return e,
     };
     if (!std.mem.eql(u8, prefix, "ID3")) return;
 
+    try reader_buffer.check(reader, id3v2_header_len);
     const header = try reader.take(id3v2_header_len);
     const flags = header[5];
     const size_bytes = header[6..10];
@@ -164,12 +173,7 @@ pub const Stream = struct {
     /// `allocator` backs every returned value, all owned by the returned
     /// `Stream` and freed together by `deinit`.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Stream {
-        // A `std.Io.Reader` asserts that its buffer can hold what is asked for,
-        // so a small one is rejected up front. A `fixed` reader returns
-        // `error.EndOfStream` instead, which is kept for short input.
-        if (reader.buffer.len < min_reader_buffer_len and reader.vtable != std.Io.Reader.fixed("").vtable) {
-            return error.ReaderBufferTooSmall;
-        }
+        try reader_buffer.check(reader, min_reader_buffer_len);
         try readMarker(reader);
 
         var stream_info: ?metadata.StreamInfo = null;
@@ -246,10 +250,17 @@ pub const Stream = struct {
     /// `reader` is left at an unspecified position, so no further frame can be
     /// read from it.
     ///
+    /// The buffer of `reader` must hold at least 2 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted. A `reader` that
+    /// `read` accepted is large enough.
+    ///
     /// The caller owns the returned frame and must call `audio.Frame.deinit` on
     /// it with the same `allocator`. It does not have to be the one passed to
     /// `read`.
     pub fn nextFrame(self: Stream, reader: *std.Io.Reader, allocator: std.mem.Allocator) NextFrameError!?audio.Frame {
+        // `Frame.read` needs 2 bytes, and would only say so after the peek.
+        try reader_buffer.check(reader, 2);
         // A clean end of stream is only valid right at a frame boundary; any
         // error.EndOfStream from within Frame.read itself (a truncated frame)
         // still propagates as a real error.
@@ -1038,4 +1049,229 @@ test "Stream.nextFrame rejects a frame whose CRC-16 does not match" {
     defer stream.deinit(std.testing.allocator);
 
     try std.testing.expectError(error.CrcMismatch, stream.nextFrame(&reader, std.testing.allocator));
+}
+
+/// Expects `read` to reject a reader whose buffer is empty or one byte under
+/// `len` without reading from it, and to succeed on `input` with a buffer of
+/// `len` bytes, for tests only.
+fn expectMinBufferLen(
+    comptime len: usize,
+    input: []const u8,
+    comptime read: fn (*std.Io.Reader) anyerror!void,
+) !void {
+    var buffer: [len]u8 = undefined;
+    for ([_]usize{ 0, len - 1 }) |short| {
+        var source: std.Io.Reader = .fixed(input);
+        var limited = source.limited(.unlimited, buffer[0..short]);
+        try std.testing.expectError(error.ReaderBufferTooSmall, read(&limited.interface));
+        try std.testing.expectEqual(@as(usize, 0), source.seek);
+    }
+    var source: std.Io.Reader = .fixed(input);
+    var limited = source.limited(.unlimited, &buffer);
+    try read(&limited.interface);
+}
+
+/// Each public `read` function, with its result freed, for tests only.
+const TestReads = struct {
+    const allocator = std.testing.allocator;
+
+    fn marker(reader: *std.Io.Reader) anyerror!void {
+        try readMarker(reader);
+    }
+    fn header(reader: *std.Io.Reader) anyerror!void {
+        _ = try metadata.Header.read(reader);
+    }
+    fn streamInfo(reader: *std.Io.Reader) anyerror!void {
+        _ = try metadata.StreamInfo.read(reader);
+    }
+    fn application(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.Application.read(reader, allocator, 5);
+        value.deinit(allocator);
+    }
+    fn seekPoint(reader: *std.Io.Reader) anyerror!void {
+        _ = try metadata.SeekPoint.read(reader);
+    }
+    fn seekTable(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.SeekTable.read(reader, allocator, metadata.SeekTable.point_size);
+        value.deinit(allocator);
+    }
+    fn vorbisComment(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.VorbisComment.read(reader, allocator);
+        value.deinit(allocator);
+    }
+    fn cueSheetIndex(reader: *std.Io.Reader) anyerror!void {
+        _ = try metadata.CueSheetIndex.read(reader);
+    }
+    fn cueSheetTrack(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.CueSheetTrack.read(reader, allocator);
+        value.deinit(allocator);
+    }
+    fn cueSheet(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.CueSheet.read(reader, allocator);
+        value.deinit(allocator);
+    }
+    fn picture(reader: *std.Io.Reader) anyerror!void {
+        const value = try metadata.Picture.read(reader, allocator);
+        value.deinit(allocator);
+    }
+    fn frameHeader(reader: *std.Io.Reader) anyerror!void {
+        _ = try audio.FrameHeader.read(reader, allocator);
+    }
+    fn frame(reader: *std.Io.Reader) anyerror!void {
+        const value = try audio.Frame.read(reader, allocator, 16);
+        value.deinit(allocator);
+    }
+    fn nextFrame(reader: *std.Io.Reader) anyerror!void {
+        var info: std.Io.Reader = .fixed(&test_stream_info_body);
+        const stream: Stream = .{ .stream_info = try metadata.StreamInfo.read(&info) };
+        const value = (try stream.nextFrame(reader, allocator)).?;
+        value.deinit(allocator);
+    }
+};
+
+test "readMarker and the metadata read functions reject a reader whose buffer is too small" {
+    try expectMinBufferLen(4, "fLaC", TestReads.marker);
+    try expectMinBufferLen(3, &[_]u8{ 0x00, 0x00, 0x00, 0x22 }, TestReads.header);
+    try expectMinBufferLen(16, &test_stream_info_body, TestReads.streamInfo);
+    try expectMinBufferLen(4, "abcd\x01", TestReads.application);
+    const seek_point: [18]u8 = @splat(0);
+    try expectMinBufferLen(8, &seek_point, TestReads.seekPoint);
+    try expectMinBufferLen(8, &seek_point, TestReads.seekTable);
+    try expectMinBufferLen(4, "\x04\x00\x00\x00test\x00\x00\x00\x00", TestReads.vorbisComment);
+
+    const index = @as([8]u8, @splat(0)) ++ [_]u8{ 1, 0, 0, 0 };
+    try expectMinBufferLen(8, &index, TestReads.cueSheetIndex);
+    // Offset, number, ISRC, flags, reserved bytes, and one index point.
+    const track = @as([8]u8, @splat(0)) ++ [_]u8{1} ++ @as([26]u8, @splat(0)) ++ [_]u8{1} ++ index;
+    try expectMinBufferLen(12, &track, TestReads.cueSheetTrack);
+    // A cuesheet that is not CD-DA, with its lead-out track (number 255) only.
+    const cue_sheet = @as([395]u8, @splat(0)) ++ [_]u8{1} ++ @as([8]u8, @splat(0)) ++
+        [_]u8{255} ++ @as([27]u8, @splat(0));
+    try expectMinBufferLen(128, &cue_sheet, TestReads.cueSheet);
+    // Picture type, two empty strings, four zero fields, and no data.
+    const picture: [32]u8 = @splat(0);
+    try expectMinBufferLen(4, &picture, TestReads.picture);
+}
+
+test "the frame read functions reject a reader whose buffer is too small" {
+    // 2304 samples, 44100 Hz, 2 channels, 16 bits per sample, frame number 0.
+    const header_bytes = [_]u8{ 0xff, 0xf8, 0x49, 0x18, 0x00 };
+    const header = header_bytes ++ [_]u8{audio.HeaderCrc.hash(&header_bytes)};
+    // Two CONSTANT subframes of value 0.
+    const body = header ++ @as([6]u8, @splat(0));
+    const crc = audio.FooterCrc.hash(&body);
+    const frame = body ++ [_]u8{ @intCast(crc >> 8), @intCast(crc & 0xff) };
+
+    try expectMinBufferLen(1, &header, TestReads.frameHeader);
+    try expectMinBufferLen(2, &frame, TestReads.frame);
+    try expectMinBufferLen(2, &frame, TestReads.nextFrame);
+}
+
+/// Turns `read` into a function of a `std.Io.Reader`, for `expectMinBufferLen`,
+/// for tests only.
+fn bitRead(comptime read: fn (*audio.BitReader) anyerror!void) fn (*std.Io.Reader) anyerror!void {
+    return struct {
+        fn call(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            var bits: audio.BitReader = .{ .source = &source };
+            try read(&bits);
+        }
+    }.call;
+}
+
+/// Each public `read` function that takes an `audio.BitReader`, with its result
+/// freed, for tests only.
+const TestBitReads = struct {
+    const allocator = std.testing.allocator;
+
+    fn readBit(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readBit();
+    }
+    fn readBits(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readBits(16);
+    }
+    fn readSignedBits(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readSignedBits(8);
+    }
+    fn readUnary(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readUnary();
+    }
+    fn subframeHeader(bits: *audio.BitReader) anyerror!void {
+        _ = try audio.SubframeHeader.read(bits);
+    }
+    fn residual(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.Residual.read(bits, allocator, 16, 0, 16);
+        value.deinit(allocator);
+    }
+    fn constantBody(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.SubframeBody.read(bits, allocator, .constant, 16, 16);
+        value.deinit(allocator);
+    }
+    fn verbatimBody(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.SubframeBody.read(bits, allocator, .verbatim, 8, 16);
+        value.deinit(allocator);
+    }
+    fn subframe(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.Subframe.read(bits, allocator, 16, 16);
+        value.deinit(allocator);
+    }
+};
+
+test "the bit-level read functions reject a reader that has no buffer" {
+    try expectMinBufferLen(1, "\x80", bitRead(TestBitReads.readBit));
+    try expectMinBufferLen(1, "\xab\xcd", bitRead(TestBitReads.readBits));
+    try expectMinBufferLen(1, "\xff", bitRead(TestBitReads.readSignedBits));
+    try expectMinBufferLen(1, "\x00\x01", bitRead(TestBitReads.readUnary));
+    try expectMinBufferLen(1, "\x00", bitRead(TestBitReads.subframeHeader));
+    // Coding method 0, partition order 0, parameter 0, and 16 values of 0.
+    try expectMinBufferLen(1, "\x00\x3f\xff\xc0", bitRead(TestBitReads.residual));
+    try expectMinBufferLen(1, "\x00\x00", bitRead(TestBitReads.constantBody));
+    const samples: [16]u8 = @splat(0);
+    try expectMinBufferLen(1, &samples, bitRead(TestBitReads.verbatimBody));
+    // A CONSTANT subframe of value 0.
+    try expectMinBufferLen(1, "\x00\x00\x00", bitRead(TestBitReads.subframe));
+}
+
+test "RecordingByteSource reading rejects a reader that has no buffer" {
+    const Reads = struct {
+        fn takeByte(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            _ = try source.takeByte();
+        }
+        fn readRecorded(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            _ = try audio.FrameHeader.readRecorded(&source);
+        }
+    };
+    const header_bytes = [_]u8{ 0xff, 0xf8, 0x49, 0x18, 0x00 };
+    const header = header_bytes ++ [_]u8{audio.HeaderCrc.hash(&header_bytes)};
+
+    try expectMinBufferLen(1, "x", Reads.takeByte);
+    try expectMinBufferLen(1, &header, Reads.readRecorded);
+}
+
+test "readMarker needs a 10-byte reader buffer to skip an ID3v2 tag" {
+    const bytes = "ID3" ++ [_]u8{ 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } ++ "fLaC";
+    var buffer: [id3v2_header_len]u8 = undefined;
+    for (constants.marker.len..id3v2_header_len) |len| {
+        var source: std.Io.Reader = .fixed(bytes);
+        var limited = source.limited(.unlimited, buffer[0..len]);
+        try std.testing.expectError(error.ReaderBufferTooSmall, readMarker(&limited.interface));
+        // The tag is still there.
+        try std.testing.expectEqualStrings("ID3", try limited.interface.peek(3));
+    }
+    var source: std.Io.Reader = .fixed(bytes);
+    var limited = source.limited(.unlimited, &buffer);
+    try readMarker(&limited.interface);
+}
+
+test "Padding.skip works with a reader that has no buffer" {
+    const bytes: [600]u8 = @splat(0);
+    var source: std.Io.Reader = .fixed(&bytes);
+    var limited = source.limited(.unlimited, &.{});
+    try metadata.Padding.skip(&limited.interface, bytes.len);
+    try std.testing.expectEqual(bytes.len, source.seek);
 }

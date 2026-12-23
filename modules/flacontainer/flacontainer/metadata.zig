@@ -1,4 +1,5 @@
 const std = @import("std");
+const reader_buffer = @import("./reader_buffer.zig");
 
 /// The metadata block type, stored in the low 7 bits of a metadata block
 /// header's first byte (RFC 9639 Section 8.1).
@@ -37,10 +38,17 @@ pub const Header = struct {
         /// `BlockHeader`: a reserved type (7-126) or the forbidden type 127
         /// (RFC 9639 Section 8.1, Table 2).
         InvalidBlockType,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads a metadata block header from `reader`.
+    ///
+    /// The buffer of `reader` must hold at least 3 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader) ReadError!Header {
+        try reader_buffer.check(reader, 3);
         const first_byte = try reader.takeByte();
         const is_last = (first_byte & 0x80) != 0;
         const type_bits: u7 = @intCast(first_byte & 0x7f);
@@ -94,6 +102,8 @@ pub const StreamInfo = struct {
         InvalidBlockSize,
         /// The bits per sample are below 4 (RFC 9639 Section 8.2).
         InvalidBitsPerSample,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads a STREAMINFO block body from `reader`. The 34-byte body is
@@ -102,7 +112,12 @@ pub const StreamInfo = struct {
     /// A block size or bit depth that RFC 9639 Section 8.2 does not allow is an
     /// error. A sample rate of 0 is accepted, because the same section permits
     /// it for data that is not audio.
+    ///
+    /// The buffer of `reader` must hold at least 16 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader) ReadError!StreamInfo {
+        try reader_buffer.check(reader, 16);
         const min_block_size = try reader.takeInt(u16, .big);
         const max_block_size = try reader.takeInt(u16, .big);
         const min_frame_size = try reader.takeInt(u24, .big);
@@ -184,7 +199,8 @@ pub const Padding = struct {
     };
 
     /// Reads a PADDING block body of `length` bytes from `reader`, checks that
-    /// every byte is zero, and drops it.
+    /// every byte is zero, and drops it. The buffer of `reader` may be of any
+    /// size.
     pub fn skip(reader: *std.Io.Reader, length: u24) ReadError!void {
         var buffer: [512]u8 = undefined;
         var remaining: usize = length;
@@ -209,12 +225,19 @@ pub const Application = struct {
     pub const ReadError = std.Io.Reader.ReadAllocError || error{
         /// The block is too short to hold the 4-byte application ID.
         InvalidBlockLength,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads an APPLICATION block body of `length` bytes from `reader`.
     /// The returned value owns `data` and must be freed with `deinit`.
+    ///
+    /// The buffer of `reader` must hold at least 4 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator, length: u24) ReadError!Application {
         if (length < 4) return error.InvalidBlockLength;
+        try reader_buffer.check(reader, 4);
         const id = (try reader.takeArray(4)).*;
         const data = try reader.readAlloc(allocator, length - 4);
         return .{ .id = id, .data = data };
@@ -236,8 +259,19 @@ pub const SeekPoint = struct {
     /// Number of samples in the target frame.
     frame_samples: u16,
 
+    /// Errors returned by `read`.
+    pub const ReadError = std.Io.Reader.Error || error{
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
+    };
+
     /// Reads one 18-byte seek point (RFC 9639 Section 8.5.1) from `reader`.
-    pub fn read(reader: *std.Io.Reader) std.Io.Reader.Error!SeekPoint {
+    ///
+    /// The buffer of `reader` must hold at least 8 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
+    pub fn read(reader: *std.Io.Reader) ReadError!SeekPoint {
+        try reader_buffer.check(reader, 8);
         return .{
             .sample_number = try reader.takeInt(u64, .big),
             .stream_offset = try reader.takeInt(u64, .big),
@@ -258,7 +292,7 @@ pub const SeekTable = struct {
     pub const point_size: u24 = 18;
 
     /// Errors returned by `read`.
-    pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
+    pub const ReadError = SeekPoint.ReadError || std.mem.Allocator.Error || error{
         /// `length` is not a whole number of seek points.
         InvalidBlockLength,
         /// The sample numbers are not in ascending order, one of them is
@@ -269,6 +303,9 @@ pub const SeekTable = struct {
 
     /// Reads a SEEKTABLE block body of `length` bytes from `reader`.
     /// The returned value owns `points` and must be freed with `deinit`.
+    ///
+    /// The buffer of `reader` must be large enough for `SeekPoint.read`, unless
+    /// `length` is 0.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator, length: u24) ReadError!SeekTable {
         if (length % point_size != 0) return error.InvalidBlockLength;
         const count = length / point_size;
@@ -312,6 +349,8 @@ pub const VorbisComment = struct {
         InvalidBlockLength,
         /// A field name has a byte outside 0x20-0x7E (RFC 9639 Section 8.6).
         InvalidCommentFieldName,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads a VORBIS_COMMENT block body from `reader` (RFC 9639 Section 8.6).
@@ -325,7 +364,12 @@ pub const VorbisComment = struct {
     ///
     /// The name of a field is everything before its first `=`, or the whole
     /// field if it has none.
+    ///
+    /// The buffer of `reader` must hold at least 4 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!VorbisComment {
+        try reader_buffer.check(reader, 4);
         // Bytes of the block body that are not accounted for yet.
         var remaining: u32 = std.math.maxInt(u24);
 
@@ -401,10 +445,17 @@ pub const CueSheetIndex = struct {
     pub const ReadError = std.Io.Reader.Error || error{
         /// A reserved bit is not zero (RFC 9639 Section 8.7.1.1).
         InvalidCueSheet,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads one index point (RFC 9639 Section 8.7.1.1) from `reader`.
+    ///
+    /// The buffer of `reader` must hold at least 8 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader) ReadError!CueSheetIndex {
+        try reader_buffer.check(reader, 8);
         const offset = try reader.takeInt(u64, .big);
         const number = try reader.takeByte();
         try readReservedBytes(reader, 3);
@@ -438,7 +489,12 @@ pub const CueSheetTrack = struct {
     ///
     /// A reserved bit that is not zero is an error. The other rules for a track
     /// depend on its place in the CUESHEET, so `CueSheet.read` checks them.
+    ///
+    /// The buffer of `reader` must hold at least 12 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!CueSheetTrack {
+        try reader_buffer.check(reader, 12);
         const offset = try reader.takeInt(u64, .big);
         const number = try reader.takeByte();
         const isrc = (try reader.takeArray(12)).*;
@@ -493,7 +549,12 @@ pub const CueSheet = struct {
     /// points, and the reserved bits are checked, those for CD-DA only if the
     /// CD-DA flag is set. The media catalog number, the ISRCs, and the number of
     /// lead-in samples are not checked.
+    ///
+    /// The buffer of `reader` must hold at least 128 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!CueSheet {
+        try reader_buffer.check(reader, 128);
         const media_catalog_number = (try reader.takeArray(128)).*;
         const lead_in_samples = try reader.takeInt(u64, .big);
         const flags = try reader.takeByte();
@@ -618,6 +679,8 @@ pub const Picture = struct {
         /// The media type, description and data lengths call for more bytes
         /// than a metadata block can hold (RFC 9639 Section 8.8).
         InvalidBlockLength,
+        /// The buffer of the reader is too small (see `read`).
+        ReaderBufferTooSmall,
     };
 
     /// Reads a PICTURE block body from `reader`.
@@ -627,7 +690,12 @@ pub const Picture = struct {
     /// The block length is not passed in, so the lengths are checked against
     /// the largest length a block header can declare before any memory is
     /// allocated for them (RFC 9639 Section 11).
+    ///
+    /// The buffer of `reader` must hold at least 4 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Picture {
+        try reader_buffer.check(reader, 4);
         // Bytes of the block body left for the three variable-length fields:
         // the largest block, less its eight 4-byte fields.
         var remaining: u32 = std.math.maxInt(u24) - 8 * 4;

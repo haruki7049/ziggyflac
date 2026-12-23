@@ -1,4 +1,5 @@
 const std = @import("std");
+const reader_buffer = @import("./reader_buffer.zig");
 
 /// The CRC-8 algorithm used to protect a frame header (RFC 9639 Section 9.1.8):
 /// polynomial 0x07, no reflection, initial value 0, no output XOR.
@@ -99,10 +100,18 @@ pub const RecordingByteSource = struct {
     }
 
     /// Errors returned by `takeByte`.
-    pub const TakeByteError = std.Io.Reader.Error || std.mem.Allocator.Error;
+    pub const TakeByteError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
+        /// The buffer of the reader is too small (see `takeByte`).
+        ReaderBufferTooSmall,
+    };
 
     /// Reads one byte from the underlying reader and records it.
+    ///
+    /// The buffer of `reader` must hold at least 1 byte, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn takeByte(self: *RecordingByteSource) TakeByteError!u8 {
+        try reader_buffer.check(self.reader, 1);
         const byte = try self.reader.takeByte();
         try self.recorded.append(self.allocator, byte);
         return byte;
@@ -110,6 +119,10 @@ pub const RecordingByteSource = struct {
 };
 
 /// Reads individual bits, most-significant-bit first, from a `RecordingByteSource`.
+///
+/// Whatever needs a byte from `source`, the reading methods and every `read`
+/// function that takes a `BitReader`, returns `error.ReaderBufferTooSmall` if
+/// the reader behind it has no buffer (see `RecordingByteSource.takeByte`).
 pub const BitReader = struct {
     source: *RecordingByteSource,
     current_byte: u8 = 0,
@@ -766,6 +779,10 @@ pub const FrameHeader = struct {
     /// Reads and validates a frame header from `reader`, including its CRC-8.
     /// `allocator` backs a throwaway `RecordingByteSource` used only to
     /// gather the header's own bytes for the CRC-8 check.
+    ///
+    /// The buffer of `reader` must hold at least 1 byte, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!FrameHeader {
         var source = RecordingByteSource{ .reader = reader, .allocator = allocator };
         defer source.deinit();
@@ -1110,11 +1127,16 @@ pub const Frame = struct {
     /// its own. Verifies both the header's CRC-8 and the frame's CRC-16
     /// footer, and that the padding bits before the footer are zero. The
     /// returned frame owns its subframes and must be freed with `deinit`.
+    ///
+    /// The buffer of `reader` must hold at least 2 bytes, the size of the CRC-16
+    /// footer, or `error.ReaderBufferTooSmall` is returned with nothing
+    /// consumed. A `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(
         reader: *std.Io.Reader,
         allocator: std.mem.Allocator,
         stream_bits_per_sample: u6,
     ) ReadError!Frame {
+        try reader_buffer.check(reader, 2);
         var source = RecordingByteSource{ .reader = reader, .allocator = allocator };
         defer source.deinit();
 
