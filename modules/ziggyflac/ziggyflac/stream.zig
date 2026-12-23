@@ -47,6 +47,8 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// of the stream, unless it is all zeros (unknown).
 /// The total sample count is compared with them, unless it is 0 (unknown).
 /// Every frame's coded number must match its position in the stream.
+/// A fixed block size stream must have equal minimum and maximum block sizes in
+/// STREAMINFO.
 pub const Decoder = struct {
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -78,6 +80,11 @@ pub const Decoder = struct {
         /// A frame's blocking strategy bit differed from the first frame's.
         /// The bit must not change during a stream (RFC 9639 Section 9.1).
         BlockingStrategyChanged,
+        /// The frames say fixed block size, but STREAMINFO's minimum and
+        /// maximum block sizes differ. RFC 9639 Section 8.2 says that equal
+        /// sizes mean a fixed block size stream, but it does not require a
+        /// decoder to reject a fixed block size stream with unequal ones.
+        BlockingStrategyMismatch,
         /// A frame's coded number is not the number of frames (fixed block
         /// size) or interchannel samples (variable block size) preceding it
         /// (RFC 9639 Section 9.1.5), for example because frames are missing,
@@ -115,6 +122,14 @@ pub const Decoder = struct {
     ///
     /// Returns `error.BlockingStrategyChanged` for a frame whose blocking
     /// strategy bit differs from the first frame's.
+    ///
+    /// Returns `error.BlockingStrategyMismatch` for a fixed block size frame if
+    /// STREAMINFO's minimum and maximum block sizes differ. This is stricter
+    /// than RFC 9639: Section 8.2 says that equal sizes mean a fixed block size
+    /// stream, not that a fixed block size stream must have equal sizes, and
+    /// Section 9.1 makes the blocking strategy bit what tells the two apart.
+    /// Such a STREAMINFO block is usually damaged, and reference `flac` reads
+    /// the coded numbers of such a stream as sample numbers.
     ///
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
     /// outside the signed range of the frame's bit depth.
@@ -165,6 +180,10 @@ pub const Decoder = struct {
             return error.BlockingStrategyChanged;
         }
         self.blocking_strategy = blocking_strategy;
+        if (blocking_strategy == .fixed and stream_info.min_block_size != stream_info.max_block_size) {
+            frame.deinit(self.allocator);
+            return error.BlockingStrategyMismatch;
+        }
         const expected_number = switch (frame.header.blocking_strategy) {
             .fixed => self.frames_decoded,
             .variable => self.samples_decoded,
@@ -247,7 +266,7 @@ fn verifySampleRange(channels: []const []const i64, bits_per_sample: u6) error{S
 fn testStreamInfo(channels: u4, sample_rate: u20, bits_per_sample: u6) flacontainer.metadata.StreamInfo {
     return .{
         .min_block_size = 16,
-        .max_block_size = 65535,
+        .max_block_size = 16,
         .min_frame_size = 0,
         .max_frame_size = 0,
         .sample_rate = sample_rate,
@@ -409,7 +428,9 @@ test "Decoder rejects a stream whose first frame is not number 0" {
 test "Decoder accepts variable block size frames numbered by sample" {
     const first: [16]i64 = @splat(1);
     const second: [32]i64 = @splat(2);
-    var bytes = try testStreamStart(1);
+    var stream_info = testStreamInfo(1, 8_000, 16);
+    stream_info.max_block_size = 32;
+    var bytes = try testStreamStartWithInfo(stream_info);
     defer bytes.deinit(std.testing.allocator);
     try appendNumberedFrame(&bytes, .variable, 0, .{ .independent = 1 }, &.{&first});
     try appendNumberedFrame(&bytes, .variable, 16, .{ .independent = 1 }, &.{&second});
@@ -589,7 +610,8 @@ test "Decoder checks samples against the frame's bit depth, not STREAMINFO's" {
 
 /// A mono 16-bit stream whose STREAMINFO declares `min_block_size` and
 /// `max_block_size`, holding one silent frame per element of `frame_sizes`,
-/// for tests only.
+/// for tests only. The frames are fixed block size ones if the two sizes are
+/// equal, and variable block size ones otherwise.
 fn testStreamWithFrameSizes(
     min_block_size: u16,
     max_block_size: u16,
@@ -601,8 +623,15 @@ fn testStreamWithFrameSizes(
     var bytes = try testStreamStartWithInfo(stream_info);
     errdefer bytes.deinit(std.testing.allocator);
     const silence: [192]i64 = @splat(0);
+    const blocking_strategy: flacontainer.audio.BlockingStrategy = if (min_block_size == max_block_size) .fixed else .variable;
+    var samples_written: u36 = 0;
     for (frame_sizes, 0..) |frame_size, number| {
-        try appendNumberedFrame(&bytes, .fixed, @intCast(number), .{ .independent = 1 }, &.{silence[0..frame_size]});
+        const coded_number: u36 = switch (blocking_strategy) {
+            .fixed => @intCast(number),
+            .variable => samples_written,
+        };
+        try appendNumberedFrame(&bytes, blocking_strategy, coded_number, .{ .independent = 1 }, &.{silence[0..frame_size]});
+        samples_written += frame_size;
     }
     return bytes;
 }
@@ -625,6 +654,8 @@ test "Decoder rejects a frame below the minimum block size that another frame fo
         .{ .min = 16, .frame_sizes = &.{ 4, 4 } },
         .{ .min = 64, .frame_sizes = &.{ 16, 64 } },
         .{ .min = 64, .frame_sizes = &.{ 64, 63, 1 } },
+        // A fixed block size stream.
+        .{ .min = 192, .frame_sizes = &.{ 192, 4, 192 } },
     };
     for (cases) |case| {
         var bytes = try testStreamWithFrameSizes(case.min, 192, case.frame_sizes);
@@ -641,6 +672,8 @@ test "Decoder accepts a last frame below the minimum block size" {
         .{ .min = 64, .frame_sizes = &.{ 64, 16 } },
         // Every size between the minimum and the maximum, in any order.
         .{ .min = 16, .frame_sizes = &.{ 16, 192, 17, 4 } },
+        // A fixed block size stream.
+        .{ .min = 192, .frame_sizes = &.{ 192, 192, 15 } },
     };
     for (cases) |case| {
         var bytes = try testStreamWithFrameSizes(case.min, 192, case.frame_sizes);
@@ -662,6 +695,46 @@ test "Decoder reports data after a short last frame as a broken frame" {
     try bytes.appendSlice(std.testing.allocator, "TAG");
 
     try std.testing.expectError(error.InvalidSyncCode, testing.collect(std.testing.allocator, bytes.items));
+}
+
+test "Decoder rejects a fixed block size stream whose STREAMINFO block sizes differ" {
+    const block: [16]i64 = @splat(0);
+    const cases = [_]struct { min: u16, max: u16 }{
+        .{ .min = 16, .max = 17 },
+        .{ .min = 16, .max = 65535 },
+    };
+    for (cases) |case| {
+        var stream_info = testStreamInfo(1, 8_000, 16);
+        stream_info.min_block_size = case.min;
+        stream_info.max_block_size = case.max;
+        var bytes = try testStreamStartWithInfo(stream_info);
+        defer bytes.deinit(std.testing.allocator);
+        try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&block});
+
+        try std.testing.expectError(error.BlockingStrategyMismatch, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder accepts a flac file with a short last frame, but not with its maximum block size damaged" {
+    // Encoded by reference libFLAC 1.5.0 with a block size of 32: three frames
+    // of 32 samples and a last frame of 4.
+    const flac_bytes = @embedFile("../testdata/multiframe.flac");
+
+    const parsed = try testing.readFrames(std.testing.allocator, flac_bytes);
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(flacontainer.audio.BlockingStrategy.fixed, parsed.items[0].header.blocking_strategy);
+    try std.testing.expectEqual(@as(u16, 4), parsed.items[parsed.items.len - 1].header.block_size);
+
+    const decoded = try testing.collect(std.testing.allocator, flac_bytes);
+    defer decoded.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 100), decoded.samples[0].len);
+
+    // The maximum block size follows the marker (4 bytes), the block header (4)
+    // and the minimum block size (2).
+    var damaged = flac_bytes.*;
+    try std.testing.expectEqual(@as(u16, 32), std.mem.readInt(u16, damaged[10..12], .big));
+    std.mem.writeInt(u16, damaged[10..12], 65312, .big);
+    try std.testing.expectError(error.BlockingStrategyMismatch, testing.collect(std.testing.allocator, &damaged));
 }
 
 test "Decoder rejects a stream that changes its blocking strategy" {
