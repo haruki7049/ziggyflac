@@ -2,6 +2,7 @@ const std = @import("std");
 const flacontainer = @import("flacontainer");
 const audio = flacontainer.audio;
 const metadata = flacontainer.metadata;
+const md5 = @import("./md5.zig");
 
 /// How `encode` codes each subframe (RFC 9639 Section 9.2).
 pub const SubframeMode = enum {
@@ -294,31 +295,10 @@ pub fn riceParameter(values: []const i32) u5 {
     return best;
 }
 
-/// The MD5 signature of the unencoded audio (RFC 9639 Section 8.2): the MD5
-/// of every sample of every channel, interleaved sample by sample, each as a
-/// signed little-endian integer sign-extended to a whole number of bytes.
+/// The MD5 signature of the unencoded audio (RFC 9639 Section 8.2).
 fn md5Signature(samples: []const []const i64, bits_per_sample: u6) [16]u8 {
     var hasher = std.crypto.hash.Md5.init(.{});
-    const bytes_per_sample: usize = (@as(usize, bits_per_sample) + 7) / 8;
-
-    var buffer: [4096]u8 = undefined;
-    var used: usize = 0;
-    for (0..samples[0].len) |index| {
-        for (samples) |channel| {
-            if (used + bytes_per_sample > buffer.len) {
-                hasher.update(buffer[0..used]);
-                used = 0;
-            }
-            // `i64` is sign-extended, so its low bytes are the sample's
-            // two's complement at any width.
-            const bits: u64 = @bitCast(channel[index]);
-            for (0..bytes_per_sample) |byte| {
-                buffer[used] = @truncate(bits >> @intCast(8 * byte));
-                used += 1;
-            }
-        }
-    }
-    hasher.update(buffer[0..used]);
+    md5.update(&hasher, samples, bits_per_sample);
 
     var signature: [16]u8 = undefined;
     hasher.final(&signature);

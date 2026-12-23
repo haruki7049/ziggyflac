@@ -3,6 +3,7 @@ const flacontainer = @import("flacontainer");
 const subframe = @import("./subframe.zig");
 const channel = @import("./channel.zig");
 const encoder = @import("./encoder.zig");
+const md5 = @import("./md5.zig");
 const testing = @import("./testing.zig");
 
 /// The PCM samples of one frame, as returned by `Decoder.next`.
@@ -47,7 +48,8 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// Each frame's samples must fit that bit depth.
 /// Each frame's block size is checked against STREAMINFO's minimum and maximum
 /// block sizes (RFC 9639 Section 8.2).
-/// The STREAMINFO MD5 signature is not verified against the decoded samples.
+/// The STREAMINFO MD5 signature is compared with the decoded samples at the end
+/// of the stream, unless it is all zeros (unknown).
 /// The total sample count is compared with them, unless it is 0 (unknown).
 /// Every frame's coded number must match its position in the stream.
 pub const Decoder = struct {
@@ -65,6 +67,9 @@ pub const Decoder = struct {
     blocking_strategy: ?flacontainer.audio.BlockingStrategy = null,
     /// The number of frames decoded so far.
     frames_decoded: u64 = 0,
+    /// The MD5 state over the samples decoded so far. Left empty if
+    /// STREAMINFO's MD5 signature is unknown.
+    md5_hasher: std.crypto.hash.Md5 = .init(.{}),
 
     /// Errors returned by `init`.
     pub const InitError = flacontainer.Stream.ReadError;
@@ -83,6 +88,9 @@ pub const Decoder = struct {
         /// (RFC 9639 Section 9.1.5), for example because frames are missing,
         /// repeated, or out of order.
         CodedNumberMismatch,
+        /// The MD5 signature of the decoded samples differs from STREAMINFO's
+        /// (RFC 9639 Section 8.2), so the audio is not what was encoded.
+        Md5Mismatch,
     };
 
     /// Reads the marker and the metadata blocks from `reader` (see
@@ -137,6 +145,12 @@ pub const Decoder = struct {
     /// `error.SampleCountMismatch` for a frame that exceeds that count, and at
     /// the end of a stream that holds fewer samples.
     ///
+    /// Unless STREAMINFO's MD5 signature is all zeros (unknown), returns
+    /// `error.Md5Mismatch` at the end of the stream, in place of `null`, if the
+    /// decoded samples do not match it. Every frame has been returned by then,
+    /// so samples must not be trusted before `next` has returned `null`. The
+    /// samples are hashed at STREAMINFO's bit depth.
+    ///
     /// The caller owns the returned frame and must free it with
     /// `DecodedFrame.deinit`. The `Decoder` keeps no reference to it.
     pub fn next(self: *Decoder) NextError!?DecodedFrame {
@@ -144,6 +158,14 @@ pub const Decoder = struct {
         const total_samples = stream_info.total_samples;
         const frame = try self.stream.nextFrame(self.reader, self.allocator) orelse {
             if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
+            if (hasMd5(stream_info)) {
+                // `final` consumes the state, so finalize a copy: `next` may be
+                // called again after the end of the stream.
+                var hasher = self.md5_hasher;
+                var signature: [16]u8 = undefined;
+                hasher.final(&signature);
+                if (!std.mem.eql(u8, &signature, &stream_info.md5_signature)) return error.Md5Mismatch;
+            }
             return null;
         };
         const blocking_strategy = self.blocking_strategy orelse frame.header.blocking_strategy;
@@ -170,10 +192,17 @@ pub const Decoder = struct {
         self.frames_decoded += 1;
         self.samples_decoded += decoded.samples[0].len;
         if (total_samples != 0 and self.samples_decoded > total_samples) return error.SampleCountMismatch;
+        if (hasMd5(stream_info)) md5.update(&self.md5_hasher, decoded.samples, stream_info.bits_per_sample);
         self.short_frame_decoded = block_size < stream_info.min_block_size;
         return decoded;
     }
 };
+
+/// Whether STREAMINFO carries an MD5 signature: all zeros means that it is not
+/// known (RFC 9639 Section 8.2).
+fn hasMd5(stream_info: flacontainer.metadata.StreamInfo) bool {
+    return !std.mem.allEqual(u8, &stream_info.md5_signature, 0);
+}
 
 /// Turns `frame` into samples. Takes ownership of `frame`, and frees it before
 /// undoing the channel decorrelation, so that no more than the parsed frame and
@@ -1243,6 +1272,84 @@ fn expectBoundedDecoding(
         std.debug.print("peak of {} bytes exceeds the bound of {} bytes\n", .{ peak.peak, bound });
         return err;
     };
+}
+
+// Every file below was made by the reference `flac` encoder, which fills in the
+// MD5 signature. channels3/5/6/7.flac: 32 samples per channel of a 16-bit sine
+// wave, 8 kHz, from raw PCM. bitdepth12/20.flac: 32 mono samples of a sine wave
+// that starts at the most negative value, 8 kHz, from a WAVE_FORMAT_EXTENSIBLE
+// file with 12 or 20 valid bits. All with `--no-padding --no-seektable`.
+test "Decoder verifies the MD5 signature of files made by flac" {
+    const cases = [_]struct { bytes: []const u8, channels: u4, bits_per_sample: u6 }{
+        .{ .bytes = @embedFile("../testdata/bitdepth8.flac"), .channels = 1, .bits_per_sample = 8 },
+        .{ .bytes = @embedFile("../testdata/bitdepth12.flac"), .channels = 1, .bits_per_sample = 12 },
+        .{ .bytes = @embedFile("../testdata/tiny.flac"), .channels = 1, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/bitdepth20.flac"), .channels = 1, .bits_per_sample = 20 },
+        .{ .bytes = @embedFile("../testdata/bitdepth24.flac"), .channels = 1, .bits_per_sample = 24 },
+        .{ .bytes = @embedFile("../testdata/bitdepth32.flac"), .channels = 1, .bits_per_sample = 32 },
+        .{ .bytes = @embedFile("../testdata/stereo.flac"), .channels = 2, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/channels3.flac"), .channels = 3, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/multichannel.flac"), .channels = 4, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/channels5.flac"), .channels = 5, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/channels6.flac"), .channels = 6, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/channels7.flac"), .channels = 7, .bits_per_sample = 16 },
+        .{ .bytes = @embedFile("../testdata/channels8.flac"), .channels = 8, .bits_per_sample = 16 },
+    };
+    for (cases) |case| {
+        var reader: std.Io.Reader = .fixed(case.bytes);
+        var decoder = try Decoder.init(std.testing.allocator, &reader);
+        defer decoder.deinit();
+        try std.testing.expectEqual(case.channels, decoder.stream.stream_info.channels);
+        try std.testing.expectEqual(case.bits_per_sample, decoder.stream.stream_info.bits_per_sample);
+        try std.testing.expect(hasMd5(decoder.stream.stream_info));
+
+        while (try decoder.next()) |frame| frame.deinit(std.testing.allocator);
+    }
+}
+
+test "Decoder reports an MD5 mismatch after returning every frame" {
+    const block: [16]i64 = @splat(1);
+    var stream_info = testStreamInfo(1, 8_000, 16);
+    stream_info.md5_signature = @splat(0xaa);
+    var bytes = try testStreamStartWithInfo(stream_info);
+    defer bytes.deinit(std.testing.allocator);
+    try appendNumberedFrame(&bytes, .fixed, 0, .{ .independent = 1 }, &.{&block});
+    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 1 }, &.{&block});
+
+    var reader: std.Io.Reader = .fixed(bytes.items);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    for (0..2) |_| {
+        const frame = (try decoder.next()).?;
+        defer frame.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(i64, &block, frame.samples[0]);
+    }
+    try std.testing.expectError(error.Md5Mismatch, decoder.next());
+}
+
+test "Decoder does not verify an all-zero MD5 signature" {
+    const bytes = try std.testing.allocator.dupe(u8, @embedFile("../testdata/tiny.flac"));
+    defer std.testing.allocator.free(bytes);
+    // STREAMINFO's MD5 signature follows the marker, the block header, and 18
+    // bytes of the block.
+    @memset(bytes[26..42], 0);
+
+    var reader: std.Io.Reader = .fixed(bytes);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    while (try decoder.next()) |frame| frame.deinit(std.testing.allocator);
+    try std.testing.expectEqual(null, try decoder.next());
+}
+
+test "Decoder keeps returning null after a matching MD5 signature" {
+    var reader: std.Io.Reader = .fixed(@embedFile("../testdata/tiny.flac"));
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    while (try decoder.next()) |frame| frame.deinit(std.testing.allocator);
+    try std.testing.expectEqual(null, try decoder.next());
 }
 
 test "Decoder never holds more than one parsed frame and its decoded samples" {
