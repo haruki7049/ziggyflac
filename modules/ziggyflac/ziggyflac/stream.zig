@@ -106,6 +106,10 @@ pub const Decoder = struct {
     /// `flacontainer.Stream.read`). `reader` must outlive the `Decoder`, and
     /// must not be read by anything else while the `Decoder` is in use.
     ///
+    /// The buffer of `reader` must hold at least 16 bytes, or
+    /// `error.ReaderBufferTooSmall` is returned. A `std.Io.Reader.fixed` reader
+    /// of any length is accepted.
+    ///
     /// `allocator` backs the metadata, every parsed frame, and every
     /// `DecodedFrame`. The returned value must be freed with `deinit`.
     pub fn init(allocator: std.mem.Allocator, reader: *std.Io.Reader) InitError!Decoder {
