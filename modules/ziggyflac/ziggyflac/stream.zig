@@ -40,6 +40,8 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// The format of the samples is STREAMINFO's, found in `stream.stream_info`;
 /// the frame headers' own sample rate and bit depth are not compared with it.
 /// Each frame's samples must fit that frame's own bit depth.
+/// Each frame's block size is checked against STREAMINFO's minimum and maximum
+/// block sizes (RFC 9639 Section 8.2).
 /// The STREAMINFO MD5 signature is not verified against the decoded samples.
 /// The total sample count is compared with them, unless it is 0 (unknown).
 /// Every frame's coded number must match its position in the stream.
@@ -50,6 +52,9 @@ pub const Decoder = struct {
     stream: flacontainer.Stream,
     /// The number of interchannel samples of the frames decoded so far.
     samples_decoded: u64 = 0,
+    /// Whether a frame below STREAMINFO's minimum block size was decoded,
+    /// which only the last frame of a stream may be.
+    short_frame_decoded: bool = false,
     /// The blocking strategy of the first frame, or `null` before it has been
     /// read. Every later frame must have the same one.
     blocking_strategy: ?flacontainer.audio.BlockingStrategy = null,
@@ -106,6 +111,13 @@ pub const Decoder = struct {
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
     /// outside the signed range of the frame's bit depth.
     ///
+    /// Returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum
+    /// block size. Only the last frame may be below the minimum block size,
+    /// which includes every frame of 1 to 15 samples (RFC 9639 Section 9.1.6).
+    /// A short frame is known not to be the last one only when another frame
+    /// follows it, so the short frame is returned, and the error is returned by
+    /// the call that reads the following frame.
+    ///
     /// Returns `error.CodedNumberMismatch` for a frame whose coded number is
     /// not the number of frames (fixed block size) or interchannel samples
     /// (variable block size) preceding it, counted from the first frame of
@@ -119,7 +131,8 @@ pub const Decoder = struct {
     /// The caller owns the returned frame and must free it with
     /// `DecodedFrame.deinit`. The `Decoder` keeps no reference to it.
     pub fn next(self: *Decoder) NextError!?DecodedFrame {
-        const total_samples = self.stream.stream_info.total_samples;
+        const stream_info = self.stream.stream_info;
+        const total_samples = stream_info.total_samples;
         const frame = try self.stream.nextFrame(self.reader, self.allocator) orelse {
             if (total_samples != 0 and self.samples_decoded != total_samples) return error.SampleCountMismatch;
             return null;
@@ -138,11 +151,17 @@ pub const Decoder = struct {
             frame.deinit(self.allocator);
             return error.CodedNumberMismatch;
         }
-        const decoded = try decodeFrame(self.allocator, frame, self.stream.stream_info);
+        const block_size = frame.header.block_size;
+        if (self.short_frame_decoded or block_size > stream_info.max_block_size) {
+            frame.deinit(self.allocator);
+            return error.InvalidBlockSize;
+        }
+        const decoded = try decodeFrame(self.allocator, frame, stream_info);
         errdefer decoded.deinit(self.allocator);
         self.frames_decoded += 1;
         self.samples_decoded += decoded.samples[0].len;
         if (total_samples != 0 and self.samples_decoded > total_samples) return error.SampleCountMismatch;
+        self.short_frame_decoded = block_size < stream_info.min_block_size;
         return decoded;
     }
 };
@@ -260,6 +279,13 @@ fn testStreamStart(channels: u4) !std.ArrayList(u8) {
 /// Like `testStreamStart`, with STREAMINFO declaring `total_samples`, for
 /// tests only.
 fn testStreamStartWithTotal(channels: u4, total_samples: u36) !std.ArrayList(u8) {
+    var stream_info = testStreamInfo(channels, 8_000, 16);
+    stream_info.total_samples = total_samples;
+    return testStreamStartWithInfo(stream_info);
+}
+
+/// The marker and `stream_info` as the only metadata block, for tests only.
+fn testStreamStartWithInfo(stream_info: flacontainer.metadata.StreamInfo) !std.ArrayList(u8) {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer buffer.deinit();
     try flacontainer.writeMarker(&buffer.writer);
@@ -268,8 +294,6 @@ fn testStreamStartWithTotal(channels: u4, total_samples: u36) !std.ArrayList(u8)
         .block_type = .stream_info,
         .length = flacontainer.metadata.StreamInfo.body_length,
     }).write(&buffer.writer);
-    var stream_info = testStreamInfo(channels, 8_000, 16);
-    stream_info.total_samples = total_samples;
     try stream_info.write(&buffer.writer);
     return buffer.toArrayList();
 }
@@ -277,8 +301,11 @@ fn testStreamStartWithTotal(channels: u4, total_samples: u36) !std.ArrayList(u8)
 test "Decoder returns one frame at a time" {
     var bytes = try testStreamStart(2);
     defer bytes.deinit(std.testing.allocator);
-    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 1, 1 }, &.{ 10, 10 } });
-    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 2 }, &.{ &.{ 2, 2 }, &.{ 20, 20 } });
+    for ([_][2]i64{ .{ 1, 10 }, .{ 2, 20 } }, 0..) |values, number| {
+        const left: [16]i64 = @splat(values[0]);
+        const right: [16]i64 = @splat(values[1]);
+        try appendNumberedFrame(&bytes, .fixed, @intCast(number), .{ .independent = 2 }, &.{ &left, &right });
+    }
 
     var reader: std.Io.Reader = .fixed(bytes.items);
     var decoder = try Decoder.init(std.testing.allocator, &reader);
@@ -288,8 +315,8 @@ test "Decoder returns one frame at a time" {
         const frame = (try decoder.next()).?;
         defer frame.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 2), frame.samples.len);
-        try std.testing.expectEqualSlices(i64, &.{ values[0], values[0] }, frame.samples[0]);
-        try std.testing.expectEqualSlices(i64, &.{ values[1], values[1] }, frame.samples[1]);
+        try std.testing.expectEqualSlices(i64, &@as([16]i64, @splat(values[0])), frame.samples[0]);
+        try std.testing.expectEqualSlices(i64, &@as([16]i64, @splat(values[1])), frame.samples[1]);
     }
     try std.testing.expectEqual(null, try decoder.next());
 }
@@ -309,10 +336,11 @@ test "Decoder rejects a stream that ends with fewer samples than STREAMINFO decl
 }
 
 test "Decoder rejects a frame that exceeds STREAMINFO's total sample count" {
-    var bytes = try testStreamStartWithTotal(1, 3);
+    var bytes = try testStreamStartWithTotal(1, 24);
     defer bytes.deinit(std.testing.allocator);
-    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&.{ 1, 2 }});
-    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 1 }, &.{&.{ 3, 4 }});
+    const samples: [16]i64 = @splat(1);
+    try appendVerbatimFrame(&bytes, .{ .independent = 1 }, &.{&samples});
+    try appendNumberedFrame(&bytes, .fixed, 1, .{ .independent = 1 }, &.{&samples});
 
     var reader: std.Io.Reader = .fixed(bytes.items);
     var decoder = try Decoder.init(std.testing.allocator, &reader);
@@ -414,14 +442,16 @@ test "Decoder undoes the decorrelation frame by frame, not once for the whole st
     // only), it would misinterpret frame 1's samples.
     var bytes = try testStreamStart(2);
     defer bytes.deinit(std.testing.allocator);
-    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &.{ 5, 5 }, &.{ -5, -5 } });
+    const fives: [16]i64 = @splat(5);
+    const minus_fives: [16]i64 = @splat(-5);
+    try appendVerbatimFrame(&bytes, .{ .independent = 2 }, &.{ &fives, &minus_fives });
     try appendNumberedFrame(&bytes, .fixed, 1, .left_side, &.{ &.{ 10, 20 }, &.{ 3, 5 } });
 
     const decoded = try testing.collect(std.testing.allocator, bytes.items);
     defer decoded.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualSlices(i64, &.{ 5, 5, 10, 20 }, decoded.samples[0]);
-    try std.testing.expectEqualSlices(i64, &.{ -5, -5, 7, 15 }, decoded.samples[1]);
+    try std.testing.expectEqualSlices(i64, &(fives ++ [_]i64{ 10, 20 }), decoded.samples[0]);
+    try std.testing.expectEqualSlices(i64, &(minus_fives ++ [_]i64{ 7, 15 }), decoded.samples[1]);
 }
 
 /// Like `appendVerbatimFrame`, with one FIXED order 2 subframe per element of
@@ -526,6 +556,83 @@ test "Decoder checks samples against the frame's bit depth, not STREAMINFO's" {
     try frame.write(std.testing.allocator, &bytes, 16);
 
     try std.testing.expectError(error.SampleOutOfRange, testing.collect(std.testing.allocator, bytes.items));
+}
+
+/// A mono 16-bit stream whose STREAMINFO declares `min_block_size` and
+/// `max_block_size`, holding one silent frame per element of `frame_sizes`,
+/// for tests only.
+fn testStreamWithFrameSizes(
+    min_block_size: u16,
+    max_block_size: u16,
+    frame_sizes: []const u16,
+) !std.ArrayList(u8) {
+    var stream_info = testStreamInfo(1, 8_000, 16);
+    stream_info.min_block_size = min_block_size;
+    stream_info.max_block_size = max_block_size;
+    var bytes = try testStreamStartWithInfo(stream_info);
+    errdefer bytes.deinit(std.testing.allocator);
+    const silence: [192]i64 = @splat(0);
+    for (frame_sizes, 0..) |frame_size, number| {
+        try appendNumberedFrame(&bytes, .fixed, @intCast(number), .{ .independent = 1 }, &.{silence[0..frame_size]});
+    }
+    return bytes;
+}
+
+test "Decoder rejects a frame above STREAMINFO's maximum block size" {
+    const cases = [_][]const u16{ &.{32}, &.{ 16, 32 }, &.{ 32, 16 } };
+    for (cases) |frame_sizes| {
+        var bytes = try testStreamWithFrameSizes(16, 16, frame_sizes);
+        defer bytes.deinit(std.testing.allocator);
+
+        try std.testing.expectError(error.InvalidBlockSize, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder rejects a frame below the minimum block size that another frame follows" {
+    // RFC 9639 Section 9.1.6 allows 1 to 15 samples in the last frame only,
+    // and Section 8.2 the same for any size below STREAMINFO's minimum.
+    const cases = [_]struct { min: u16, frame_sizes: []const u16 }{
+        .{ .min = 16, .frame_sizes = &.{ 192, 4, 192 } },
+        .{ .min = 16, .frame_sizes = &.{ 4, 4 } },
+        .{ .min = 64, .frame_sizes = &.{ 16, 64 } },
+        .{ .min = 64, .frame_sizes = &.{ 64, 63, 1 } },
+    };
+    for (cases) |case| {
+        var bytes = try testStreamWithFrameSizes(case.min, 192, case.frame_sizes);
+        defer bytes.deinit(std.testing.allocator);
+
+        try std.testing.expectError(error.InvalidBlockSize, testing.collect(std.testing.allocator, bytes.items));
+    }
+}
+
+test "Decoder accepts a last frame below the minimum block size" {
+    const cases = [_]struct { min: u16, frame_sizes: []const u16 }{
+        .{ .min = 16, .frame_sizes = &.{1} },
+        .{ .min = 16, .frame_sizes = &.{ 192, 15 } },
+        .{ .min = 64, .frame_sizes = &.{ 64, 16 } },
+        // Every size between the minimum and the maximum, in any order.
+        .{ .min = 16, .frame_sizes = &.{ 16, 192, 17, 4 } },
+    };
+    for (cases) |case| {
+        var bytes = try testStreamWithFrameSizes(case.min, 192, case.frame_sizes);
+        defer bytes.deinit(std.testing.allocator);
+
+        const decoded = try testing.collect(std.testing.allocator, bytes.items);
+        defer decoded.deinit(std.testing.allocator);
+
+        var total: usize = 0;
+        for (case.frame_sizes) |frame_size| total += frame_size;
+        try std.testing.expectEqual(total, decoded.samples[0].len);
+    }
+}
+
+test "Decoder reports data after a short last frame as a broken frame" {
+    var bytes = try testStreamWithFrameSizes(16, 16, &.{ 16, 4 });
+    defer bytes.deinit(std.testing.allocator);
+    // The start of an ID3v1 tag, which is not a frame.
+    try bytes.appendSlice(std.testing.allocator, "TAG");
+
+    try std.testing.expectError(error.InvalidSyncCode, testing.collect(std.testing.allocator, bytes.items));
 }
 
 test "Decoder rejects a stream that changes its blocking strategy" {
