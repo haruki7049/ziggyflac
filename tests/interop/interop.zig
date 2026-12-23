@@ -393,6 +393,8 @@ test "Decoder accepts a seek table written by flac, with placeholders" {
         .sample_rate = baseline.sample_rate,
         .bits_per_sample = baseline.bits_per_sample,
         .block_size = 4096,
+        .subframe_mode = .fixed0,
+        .stream_info_mode = .complete,
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
 
