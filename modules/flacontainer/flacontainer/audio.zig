@@ -100,10 +100,18 @@ pub const RecordingByteSource = struct {
     }
 
     /// Errors returned by `takeByte`.
-    pub const TakeByteError = std.Io.Reader.Error || std.mem.Allocator.Error;
+    pub const TakeByteError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
+        /// The buffer of the reader is too small (see `takeByte`).
+        ReaderBufferTooSmall,
+    };
 
     /// Reads one byte from the underlying reader and records it.
+    ///
+    /// The buffer of `reader` must hold at least 1 byte, or
+    /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
+    /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn takeByte(self: *RecordingByteSource) TakeByteError!u8 {
+        try reader_buffer.check(self.reader, 1);
         const byte = try self.reader.takeByte();
         try self.recorded.append(self.allocator, byte);
         return byte;
@@ -111,6 +119,10 @@ pub const RecordingByteSource = struct {
 };
 
 /// Reads individual bits, most-significant-bit first, from a `RecordingByteSource`.
+///
+/// Whatever needs a byte from `source`, the reading methods and every `read`
+/// function that takes a `BitReader`, returns `error.ReaderBufferTooSmall` if
+/// the reader behind it has no buffer (see `RecordingByteSource.takeByte`).
 pub const BitReader = struct {
     source: *RecordingByteSource,
     current_byte: u8 = 0,
@@ -762,8 +774,6 @@ pub const FrameHeader = struct {
         ReservedSampleSize,
         InvalidCodedNumber,
         CrcMismatch,
-        /// The buffer of the reader is too small (see `read`).
-        ReaderBufferTooSmall,
     };
 
     /// Reads and validates a frame header from `reader`, including its CRC-8.
@@ -774,7 +784,6 @@ pub const FrameHeader = struct {
     /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
     /// `std.Io.Reader.fixed` reader of any length is accepted.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!FrameHeader {
-        try reader_buffer.check(reader, 1);
         var source = RecordingByteSource{ .reader = reader, .allocator = allocator };
         defer source.deinit();
         return readRecorded(&source);

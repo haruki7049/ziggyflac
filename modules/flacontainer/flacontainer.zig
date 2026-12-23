@@ -1167,6 +1167,92 @@ test "the frame read functions reject a reader whose buffer is too small" {
     try expectMinBufferLen(2, &frame, TestReads.nextFrame);
 }
 
+/// Turns `read` into a function of a `std.Io.Reader`, for `expectMinBufferLen`,
+/// for tests only.
+fn bitRead(comptime read: fn (*audio.BitReader) anyerror!void) fn (*std.Io.Reader) anyerror!void {
+    return struct {
+        fn call(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            var bits: audio.BitReader = .{ .source = &source };
+            try read(&bits);
+        }
+    }.call;
+}
+
+/// Each public `read` function that takes an `audio.BitReader`, with its result
+/// freed, for tests only.
+const TestBitReads = struct {
+    const allocator = std.testing.allocator;
+
+    fn readBit(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readBit();
+    }
+    fn readBits(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readBits(16);
+    }
+    fn readSignedBits(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readSignedBits(8);
+    }
+    fn readUnary(bits: *audio.BitReader) anyerror!void {
+        _ = try bits.readUnary();
+    }
+    fn subframeHeader(bits: *audio.BitReader) anyerror!void {
+        _ = try audio.SubframeHeader.read(bits);
+    }
+    fn residual(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.Residual.read(bits, allocator, 16, 0, 16);
+        value.deinit(allocator);
+    }
+    fn constantBody(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.SubframeBody.read(bits, allocator, .constant, 16, 16);
+        value.deinit(allocator);
+    }
+    fn verbatimBody(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.SubframeBody.read(bits, allocator, .verbatim, 8, 16);
+        value.deinit(allocator);
+    }
+    fn subframe(bits: *audio.BitReader) anyerror!void {
+        const value = try audio.Subframe.read(bits, allocator, 16, 16);
+        value.deinit(allocator);
+    }
+};
+
+test "the bit-level read functions reject a reader that has no buffer" {
+    try expectMinBufferLen(1, "\x80", bitRead(TestBitReads.readBit));
+    try expectMinBufferLen(1, "\xab\xcd", bitRead(TestBitReads.readBits));
+    try expectMinBufferLen(1, "\xff", bitRead(TestBitReads.readSignedBits));
+    try expectMinBufferLen(1, "\x00\x01", bitRead(TestBitReads.readUnary));
+    try expectMinBufferLen(1, "\x00", bitRead(TestBitReads.subframeHeader));
+    // Coding method 0, partition order 0, parameter 0, and 16 values of 0.
+    try expectMinBufferLen(1, "\x00\x3f\xff\xc0", bitRead(TestBitReads.residual));
+    try expectMinBufferLen(1, "\x00\x00", bitRead(TestBitReads.constantBody));
+    const samples: [16]u8 = @splat(0);
+    try expectMinBufferLen(1, &samples, bitRead(TestBitReads.verbatimBody));
+    // A CONSTANT subframe of value 0.
+    try expectMinBufferLen(1, "\x00\x00\x00", bitRead(TestBitReads.subframe));
+}
+
+test "RecordingByteSource reading rejects a reader that has no buffer" {
+    const Reads = struct {
+        fn takeByte(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            _ = try source.takeByte();
+        }
+        fn readRecorded(reader: *std.Io.Reader) anyerror!void {
+            var source: audio.RecordingByteSource = .{ .reader = reader, .allocator = std.testing.allocator };
+            defer source.deinit();
+            _ = try audio.FrameHeader.readRecorded(&source);
+        }
+    };
+    const header_bytes = [_]u8{ 0xff, 0xf8, 0x49, 0x18, 0x00 };
+    const header = header_bytes ++ [_]u8{audio.HeaderCrc.hash(&header_bytes)};
+
+    try expectMinBufferLen(1, "x", Reads.takeByte);
+    try expectMinBufferLen(1, &header, Reads.readRecorded);
+}
+
 test "readMarker needs a 10-byte reader buffer to skip an ID3v2 tag" {
     const bytes = "ID3" ++ [_]u8{ 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } ++ "fLaC";
     var buffer: [id3v2_header_len]u8 = undefined;
