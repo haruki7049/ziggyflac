@@ -88,11 +88,18 @@ pub const ChannelAssignment = union(enum) {
 
 /// A byte source that records every byte read from the underlying
 /// `std.Io.Reader` into a growable buffer, so the exact raw bytes of a frame
-/// can be replayed into a CRC afterwards.
+/// can be replayed into a CRC afterwards. With `footer_crc` set, the bytes go
+/// into that CRC as they arrive and are not kept.
 pub const RecordingByteSource = struct {
     reader: *std.Io.Reader,
     allocator: std.mem.Allocator,
     recorded: std.ArrayList(u8) = .empty,
+    /// When not `null`, `takeByte` adds every byte to this CRC-16 instead of
+    /// appending it to `recorded`, so that memory does not grow with the number
+    /// of bytes read. `Frame.read` sets it after the frame header, because a
+    /// unary code can hold a very long run of zeros. It must be `null` while a
+    /// frame header is read, whose CRC-8 is computed from `recorded`.
+    footer_crc: ?FooterCrc = null,
 
     /// Frees the recorded bytes.
     pub fn deinit(self: *RecordingByteSource) void {
@@ -105,7 +112,8 @@ pub const RecordingByteSource = struct {
         ReaderBufferTooSmall,
     };
 
-    /// Reads one byte from the underlying reader and records it.
+    /// Reads one byte from the underlying reader and records it, or adds it to
+    /// `footer_crc` if that is set.
     ///
     /// The buffer of `reader` must hold at least 1 byte, or
     /// `error.ReaderBufferTooSmall` is returned with nothing consumed. A
@@ -113,7 +121,11 @@ pub const RecordingByteSource = struct {
     pub fn takeByte(self: *RecordingByteSource) TakeByteError!u8 {
         try reader_buffer.check(self.reader, 1);
         const byte = try self.reader.takeByte();
-        try self.recorded.append(self.allocator, byte);
+        if (self.footer_crc) |*crc| {
+            crc.update(&.{byte});
+        } else {
+            try self.recorded.append(self.allocator, byte);
+        }
         return byte;
     }
 };
@@ -179,6 +191,14 @@ pub const BitReader = struct {
     /// checking one bit at a time. The count saturates at `maxInt(u32)`, which
     /// every caller rejects as out of range.
     pub fn readUnary(self: *BitReader) Error!u32 {
+        // The saturated count never exceeds this limit, so the result is never
+        // `null`.
+        return (try self.readUnaryUpTo(std.math.maxInt(u32))).?;
+    }
+
+    /// Like `readUnary`, but returns `null` as soon as the count exceeds `max`,
+    /// without reading on to the terminating 1 bit, which may never come.
+    fn readUnaryUpTo(self: *BitReader, max: u32) Error!?u32 {
         var count: u32 = 0;
         while (true) {
             if (self.bits_remaining == 0) {
@@ -193,6 +213,7 @@ pub const BitReader = struct {
                 // No terminating 1 bit in the unconsumed part of this byte.
                 count +|= window_width;
                 self.bits_remaining = 0;
+                if (count > max) return null;
                 continue;
             }
 
@@ -200,7 +221,7 @@ pub const BitReader = struct {
             const zeros_in_window: u4 = leading_in_byte - (8 - window_width);
             count +|= zeros_in_window;
             self.bits_remaining -= zeros_in_window + 1; // also consume the terminating 1 bit
-            return count;
+            return if (count > max) null else count;
         }
     }
 
@@ -343,8 +364,10 @@ pub const SubframeHeader = struct {
         const subframe_type = try SubframeType.decode(@intCast(try bits.readBits(6)));
         var wasted_bits: u6 = 0;
         if (try bits.readBit() == 1) {
-            const count = @as(u64, try bits.readUnary()) + 1;
-            wasted_bits = std.math.cast(u6, count) orelse return error.InvalidWastedBits;
+            // `wasted_bits` is the number of zeros plus one, which limits the
+            // zeros that are worth reading.
+            const zeros = try bits.readUnaryUpTo(std.math.maxInt(u6) - 1) orelse return error.InvalidWastedBits;
+            wasted_bits = @intCast(zeros + 1);
         }
         return .{ .subframe_type = subframe_type, .wasted_bits = wasted_bits };
     }
@@ -523,7 +546,10 @@ fn readEscapedValue(bits: *BitReader, raw_bits: u7) BitReader.Error!i32 {
 /// (RFC 9639 Section 9.2.7). A value that does not fit the residual range is
 /// `error.ResidualOutOfRange` (Section 9.2.7.3).
 fn readRiceValue(bits: *BitReader, k: u7) (BitReader.Error || error{ResidualOutOfRange})!i32 {
-    const quotient = try bits.readUnary();
+    // No larger quotient can fold into the residual range, so a longer run of
+    // zeros is rejected without being read to its end.
+    const max_quotient = @as(u32, std.math.maxInt(u32) - 1) >> @intCast(k);
+    const quotient = try bits.readUnaryUpTo(max_quotient) orelse return error.ResidualOutOfRange;
     const remainder = try bits.readBits(k);
     const folded = (@as(u64, quotient) << @intCast(k)) | remainder;
     // `maxInt(u32)` unfolds to -2^31, which is excluded along with anything
@@ -1152,14 +1178,12 @@ pub const Frame = struct {
         const bits_per_sample = header.bits_per_sample orelse stream_bits_per_sample;
         const channel_count = header.channel_assignment.channelCount();
 
-        // Reserve capacity for the rest of the frame up front, so the
-        // per-byte appends below don't repeatedly grow `source.recorded`.
-        // This is only a hint: an unusually large residual can still exceed
-        // it, and `RecordingByteSource.takeByte` grows the buffer safely
-        // (never `appendAssumeCapacity`) if that happens, since a malformed
-        // or adversarial frame must never be treated as undefined behavior.
-        const estimated_body_bytes = (@as(usize, header.block_size) * channel_count * (@as(usize, bits_per_sample) + 1) + 7) / 8;
-        try source.recorded.ensureTotalCapacity(allocator, source.recorded.items.len + estimated_body_bytes);
+        // From here on the CRC-16 is computed as the bytes arrive: the size of
+        // the subframes has no useful limit, as a unary code can hold a very
+        // long run of zeros, so the bytes are not kept.
+        var footer_crc: FooterCrc = .init();
+        footer_crc.update(source.recorded.items);
+        source.footer_crc = footer_crc;
 
         const subframes = try allocator.alloc(Subframe, channel_count);
         var filled: usize = 0;
@@ -1182,7 +1206,7 @@ pub const Frame = struct {
         // padding and leaves the reader aligned at the footer.
         if (try bit_reader.readBits(bit_reader.bits_remaining) != 0) return error.InvalidPadding;
 
-        const expected_crc = FooterCrc.hash(source.recorded.items);
+        const expected_crc = source.footer_crc.?.final();
         const actual_crc = try reader.takeInt(u16, .big);
         try verifyCrc(expected_crc, actual_crc);
 
@@ -1816,6 +1840,48 @@ test "Subframe.read rejects wasted bits that leave no bits per sample" {
     try expectSubframeError(error.InvalidWastedBits, &.{ 0x01, 0x01 }, 8, 4);
     // A wasted bits count too large for `SubframeHeader.wasted_bits`.
     try expectSubframeError(error.InvalidWastedBits, &.{ 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 }, 8, 4);
+}
+
+test "Frame.read does not keep a long run of zeros" {
+    // With Rice parameter 0, the residual 1 << 19 folds to 1 << 20 zero bits,
+    // 128 KiB, which is a valid frame.
+    var residual = [_]i32{1 << 19};
+    var subframes = [_]Subframe{.{
+        .header = .{ .subframe_type = .{ .fixed = 0 }, .wasted_bits = 0 },
+        .body = .{ .fixed = .{ .warmup = &.{}, .residual = .{ .values = &residual, .rice_parameter = 0 } } },
+    }};
+    const frame: Frame = .{
+        .header = .{
+            .blocking_strategy = .fixed,
+            .block_size = 1,
+            .sample_rate = null,
+            .channel_assignment = .{ .independent = 1 },
+            .bits_per_sample = null,
+            .coded_number = 0,
+        },
+        .subframes = &subframes,
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    try frame.write(std.testing.allocator, &bytes, 24);
+    try std.testing.expect(bytes.items.len > 128 * 1024);
+
+    // Far less memory than the frame takes in the stream.
+    var memory: [4 * 1024]u8 = undefined;
+    var fixed_buffer: std.heap.FixedBufferAllocator = .init(&memory);
+    var reader: std.Io.Reader = .fixed(bytes.items);
+
+    const read = try Frame.read(&reader, fixed_buffer.allocator(), 24);
+    try std.testing.expectEqualSlices(i32, &residual, read.subframes[0].body.fixed.residual.values);
+}
+
+test "Subframe.read stops at a run of zeros too long for its value" {
+    // Neither input has the 1 bit that ends the unary code.
+    // CONSTANT with the wasted-bits flag, then 63 zeros.
+    try expectSubframeError(error.InvalidWastedBits, &.{ 0x01, 0, 0, 0, 0, 0, 0, 0, 0 }, 8, 4);
+    // FIXED order 0, 5-bit parameters, partition order 0, Rice parameter 30,
+    // then more zeros than the largest quotient, 3.
+    try expectSubframeError(error.ResidualOutOfRange, &.{ 0x10, 0x43, 0xc0 }, 8, 1);
 }
 
 test "Residual.write codes folded values with a Rice parameter, matching hand-assembled bits" {
