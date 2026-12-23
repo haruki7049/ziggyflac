@@ -37,8 +37,9 @@ pub const DecodeError = subframe.DecodeError || channel.DecodeError || error{
 /// Decodes a FLAC stream one frame at a time, so that memory use does not grow
 /// with the length of the stream.
 ///
-/// The format of the samples is STREAMINFO's, found in `stream.stream_info`;
-/// the frame headers' own sample rate and bit depth are not compared with it.
+/// The format of the samples is STREAMINFO's, found in `stream.stream_info`.
+/// A frame header must refer to STREAMINFO's sample rate or state the same one.
+/// The frame headers' own bit depth is not compared with STREAMINFO's.
 /// Each frame's samples must fit that frame's own bit depth.
 /// Each frame's block size is checked against STREAMINFO's minimum and maximum
 /// block sizes (RFC 9639 Section 8.2).
@@ -78,6 +79,9 @@ pub const Decoder = struct {
         /// (RFC 9639 Section 9.1.5), for example because frames are missing,
         /// repeated, or out of order.
         CodedNumberMismatch,
+        /// A frame header's sample rate differed from STREAMINFO's. RFC 9639
+        /// Sections 8.2 and 9 let a decoder stop on such a stream.
+        SampleRateMismatch,
     };
 
     /// Reads the marker and the metadata blocks from `reader` (see
@@ -107,6 +111,10 @@ pub const Decoder = struct {
     ///
     /// Returns `error.BlockingStrategyChanged` for a frame whose blocking
     /// strategy bit differs from the first frame's.
+    ///
+    /// Returns `error.SampleRateMismatch` for a frame whose header states a
+    /// sample rate other than STREAMINFO's, including any rate when
+    /// STREAMINFO's is 0. A header that refers to STREAMINFO is accepted.
     ///
     /// Returns `error.SampleOutOfRange` for a frame with a decoded sample
     /// outside the signed range of the frame's bit depth.
@@ -150,6 +158,12 @@ pub const Decoder = struct {
         if (frame.header.coded_number != expected_number) {
             frame.deinit(self.allocator);
             return error.CodedNumberMismatch;
+        }
+        if (frame.header.sample_rate) |sample_rate| {
+            if (sample_rate != stream_info.sample_rate) {
+                frame.deinit(self.allocator);
+                return error.SampleRateMismatch;
+            }
         }
         const block_size = frame.header.block_size;
         if (self.short_frame_decoded or block_size > stream_info.max_block_size) {
@@ -248,6 +262,19 @@ fn appendNumberedFrame(
     channel_assignment: flacontainer.audio.ChannelAssignment,
     raws: []const []const i64,
 ) !void {
+    try appendRatedFrame(out, blocking_strategy, coded_number, null, channel_assignment, raws);
+}
+
+/// Like `appendNumberedFrame`, with the sample rate that the frame header
+/// states, or `null` to refer to STREAMINFO, for tests only.
+fn appendRatedFrame(
+    out: *std.ArrayList(u8),
+    blocking_strategy: flacontainer.audio.BlockingStrategy,
+    coded_number: u36,
+    sample_rate: ?u32,
+    channel_assignment: flacontainer.audio.ChannelAssignment,
+    raws: []const []const i64,
+) !void {
     const allocator = std.testing.allocator;
     var subframes: [8]flacontainer.audio.Subframe = undefined;
     for (subframes[0..raws.len], raws) |*sub, raw| {
@@ -260,7 +287,7 @@ fn appendNumberedFrame(
         .header = .{
             .blocking_strategy = blocking_strategy,
             .block_size = @intCast(raws[0].len),
-            .sample_rate = null,
+            .sample_rate = sample_rate,
             .channel_assignment = channel_assignment,
             .bits_per_sample = null,
             .coded_number = coded_number,
@@ -296,6 +323,44 @@ fn testStreamStartWithInfo(stream_info: flacontainer.metadata.StreamInfo) !std.A
     }).write(&buffer.writer);
     try stream_info.write(&buffer.writer);
     return buffer.toArrayList();
+}
+
+test "Decoder accepts a frame header that agrees with or refers to STREAMINFO's sample rate" {
+    // STREAMINFO declares 8 kHz.
+    var bytes = try testStreamStart(1);
+    defer bytes.deinit(std.testing.allocator);
+    const samples: [16]i64 = @splat(1);
+    for ([_]?u32{ 8_000, null }, 0..) |sample_rate, number| {
+        try appendRatedFrame(&bytes, .fixed, @intCast(number), sample_rate, .{ .independent = 1 }, &.{&samples});
+    }
+
+    var reader: std.Io.Reader = .fixed(bytes.items);
+    var decoder = try Decoder.init(std.testing.allocator, &reader);
+    defer decoder.deinit();
+
+    for (0..2) |_| {
+        const frame = (try decoder.next()).?;
+        frame.deinit(std.testing.allocator);
+    }
+    try std.testing.expectEqual(null, try decoder.next());
+}
+
+test "Decoder rejects a frame whose sample rate differs from STREAMINFO's" {
+    for ([_]u20{ 8_000, 0 }) |declared| {
+        var bytes = try testStreamStartWithInfo(testStreamInfo(1, declared, 16));
+        defer bytes.deinit(std.testing.allocator);
+        const samples: [16]i64 = @splat(1);
+        try appendRatedFrame(&bytes, .fixed, 0, null, .{ .independent = 1 }, &.{&samples});
+        try appendRatedFrame(&bytes, .fixed, 1, 16_000, .{ .independent = 1 }, &.{&samples});
+
+        var reader: std.Io.Reader = .fixed(bytes.items);
+        var decoder = try Decoder.init(std.testing.allocator, &reader);
+        defer decoder.deinit();
+
+        const frame = (try decoder.next()).?;
+        frame.deinit(std.testing.allocator);
+        try std.testing.expectError(error.SampleRateMismatch, decoder.next());
+    }
 }
 
 test "Decoder returns one frame at a time" {

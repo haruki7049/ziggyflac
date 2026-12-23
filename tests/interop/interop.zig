@@ -2,7 +2,8 @@
 //! decoded by the reference `flac` decoder, and the PCM it writes is compared
 //! with the samples that were encoded. In the other direction, a seek table
 //! written by the reference `flac` encoder is read back by
-//! `ziggyflac.stream.Decoder`.
+//! `ziggyflac.stream.Decoder`, and so are the sample rates that it writes into
+//! frame headers.
 //!
 //! The encoder is otherwise only checked against this repository's own
 //! decoder, so a stream that both misread in the same way would go unnoticed.
@@ -426,4 +427,90 @@ test "Decoder accepts a seek table written by flac, with placeholders" {
     try std.testing.expect(placeholders > 0);
 
     try checkDecoder(bytes, samples);
+}
+
+/// Sample rates for `flac` to write: one with a dedicated frame header code,
+/// one for each of the uncommon sample rate codes (in kHz, in tens of Hz, and
+/// in Hz), and one that none of them can hold, so that the frame header refers
+/// to STREAMINFO (RFC 9639 Section 9.1.2).
+const flac_sample_rates = [_]struct { sample_rate: u20, in_frame_header: bool }{
+    .{ .sample_rate = 44100, .in_frame_header = true },
+    .{ .sample_rate = 11000, .in_frame_header = true },
+    .{ .sample_rate = 100010, .in_frame_header = true },
+    .{ .sample_rate = 12345, .in_frame_header = true },
+    .{ .sample_rate = 1048575, .in_frame_header = false },
+};
+
+test "Decoder accepts the sample rates that flac writes, and rejects a STREAMINFO that differs" {
+    try requireFlac();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 16-bit stereo, the baseline, as interleaved little-endian raw PCM.
+    const samples = try generateSamples(allocator, .{});
+    defer freeSamples(allocator, samples);
+    const pcm = try allocator.alloc(u8, samples.len * samples[0].len * 2);
+    defer allocator.free(pcm);
+    for (samples, 0..) |channel, channel_index| {
+        for (channel, 0..) |sample, index| {
+            const offset = (index * samples.len + channel_index) * 2;
+            std.mem.writeInt(i16, pcm[offset..][0..2], @intCast(sample), .little);
+        }
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.raw", .data = pcm });
+
+    for (flac_sample_rates) |case| {
+        errdefer std.debug.print("sample rate case failed: {any}\n", .{case});
+
+        var rate_buffer: [32]u8 = undefined;
+        const rate_argument = try std.fmt.bufPrint(&rate_buffer, "--sample-rate={d}", .{case.sample_rate});
+        // `--lax` permits rates outside the streamable subset.
+        const result = try std.process.run(allocator, io, .{
+            .argv = &.{
+                "flac",
+                "--silent",
+                "--force",
+                "--lax",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--channels=2",
+                "--bps=16",
+                rate_argument,
+                "--output-name=rate.flac",
+                "in.raw",
+            },
+            .cwd = .{ .dir = tmp.dir },
+        });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (!result.term.success()) {
+            std.debug.print("flac could not encode ({any}): {s}\n", .{ result.term, result.stderr });
+            return error.FlacFailed;
+        }
+        const bytes = try tmp.dir.readFileAlloc(io, "rate.flac", allocator, .unlimited);
+        defer allocator.free(bytes);
+
+        // Make sure that `flac` wrote the frame header form this case is about.
+        var reader: std.Io.Reader = .fixed(bytes);
+        var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
+        defer decoder.deinit();
+        const frame = (try decoder.stream.nextFrame(&reader, allocator)).?;
+        defer frame.deinit(allocator);
+        const stated: ?u32 = if (case.in_frame_header) case.sample_rate else null;
+        try std.testing.expectEqual(stated, frame.header.sample_rate);
+
+        try checkDecoder(bytes, samples);
+
+        // Flip the lowest bit of STREAMINFO's sample rate, which follows the
+        // marker, the block header, and the block and frame size bounds.
+        bytes[20] ^= 0x10;
+        if (case.in_frame_header) {
+            try std.testing.expectError(error.SampleRateMismatch, checkDecoder(bytes, samples));
+        } else {
+            try checkDecoder(bytes, samples);
+        }
+    }
 }
