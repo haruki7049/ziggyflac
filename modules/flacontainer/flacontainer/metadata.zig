@@ -175,11 +175,25 @@ pub const StreamInfo = struct {
 };
 
 /// The PADDING metadata block (RFC 9639 Section 8.3): `length` bytes of
-/// unused space, whose contents carry no meaning.
+/// unused space, every bit of which is zero.
 pub const Padding = struct {
-    /// Discards a PADDING block body of `length` bytes from `reader`.
-    pub fn skip(reader: *std.Io.Reader, length: u24) std.Io.Reader.Error!void {
-        try reader.discardAll(length);
+    /// Errors returned by `skip`.
+    pub const ReadError = std.Io.Reader.Error || error{
+        /// A byte of the block body is not zero.
+        InvalidPadding,
+    };
+
+    /// Reads a PADDING block body of `length` bytes from `reader`, checks that
+    /// every byte is zero, and drops it.
+    pub fn skip(reader: *std.Io.Reader, length: u24) ReadError!void {
+        var buffer: [512]u8 = undefined;
+        var remaining: usize = length;
+        while (remaining > 0) {
+            const chunk = buffer[0..@min(remaining, buffer.len)];
+            try reader.readSliceAll(chunk);
+            if (!std.mem.allEqual(u8, chunk, 0)) return error.InvalidPadding;
+            remaining -= chunk.len;
+        }
     }
 };
 
@@ -233,6 +247,9 @@ pub const SeekPoint = struct {
 };
 
 /// The SEEKTABLE metadata block (RFC 9639 Section 8.5): a table of seek points.
+///
+/// `read` checks the order of the sample numbers only. The offsets and frame
+/// sample counts are not checked against the audio frames.
 pub const SeekTable = struct {
     /// Seek points, owned by this `SeekTable` and freed by `deinit`.
     points: []SeekPoint,
@@ -244,6 +261,10 @@ pub const SeekTable = struct {
     pub const ReadError = std.Io.Reader.Error || std.mem.Allocator.Error || error{
         /// `length` is not a whole number of seek points.
         InvalidBlockLength,
+        /// The sample numbers are not in ascending order, one of them is
+        /// repeated, or a placeholder point is followed by another kind of
+        /// point (RFC 9639 Section 8.5.1).
+        InvalidSeekPointOrder,
     };
 
     /// Reads a SEEKTABLE block body of `length` bytes from `reader`.
@@ -253,7 +274,19 @@ pub const SeekTable = struct {
         const count = length / point_size;
         const points = try allocator.alloc(SeekPoint, count);
         errdefer allocator.free(points);
-        for (points) |*point| point.* = try SeekPoint.read(reader);
+        // Placeholder points have the largest sample number, so requiring every
+        // other point to be above the one before it also keeps all of the
+        // placeholders at the end of the table.
+        const placeholder = std.math.maxInt(u64);
+        var previous: ?u64 = null;
+        for (points) |*point| {
+            point.* = try SeekPoint.read(reader);
+            if (previous) |sample_number| {
+                if (point.sample_number != placeholder and point.sample_number <= sample_number)
+                    return error.InvalidSeekPointOrder;
+            }
+            previous = point.sample_number;
+        }
         return .{ .points = points };
     }
 
@@ -264,8 +297,8 @@ pub const SeekTable = struct {
 };
 
 /// The VORBIS_COMMENT metadata block (RFC 9639 Section 8.6): a vendor string
-/// and a list of `NAME=VALUE` comment fields, all UTF-8 and not validated by
-/// `read`.
+/// and a list of `NAME=VALUE` comment fields, all UTF-8. `read` checks the field
+/// names only, not that the strings are valid UTF-8.
 pub const VorbisComment = struct {
     /// Vendor string, owned by this `VorbisComment` and freed by `deinit`.
     vendor: []u8,
@@ -277,6 +310,8 @@ pub const VorbisComment = struct {
         /// The lengths and the field count in the block add up to more than a
         /// metadata block can hold (RFC 9639 Section 8.1).
         InvalidBlockLength,
+        /// A field name has a byte outside 0x20-0x7E (RFC 9639 Section 8.6).
+        InvalidCommentFieldName,
     };
 
     /// Reads a VORBIS_COMMENT block body from `reader` (RFC 9639 Section 8.6).
@@ -287,6 +322,9 @@ pub const VorbisComment = struct {
     /// The block length is not passed in, so the lengths and the field count
     /// are checked against the largest length a block header can declare
     /// before any memory is allocated for them (RFC 9639 Section 11).
+    ///
+    /// The name of a field is everything before its first `=`, or the whole
+    /// field if it has none.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!VorbisComment {
         // Bytes of the block body that are not accounted for yet.
         var remaining: u32 = std.math.maxInt(u24);
@@ -309,10 +347,21 @@ pub const VorbisComment = struct {
         for (0..comment_count) |_| {
             const comment = try readString(reader, allocator, &remaining);
             errdefer allocator.free(comment);
+            try checkFieldName(comment);
             try comments.append(allocator, comment);
         }
 
         return .{ .vendor = vendor, .comments = try comments.toOwnedSlice(allocator) };
+    }
+
+    /// Checks that the name of `field` only has the characters U+0020 through
+    /// U+007E (RFC 9639 Section 8.6). The name ends before the first `=`, so it
+    /// cannot contain one.
+    fn checkFieldName(field: []const u8) error{InvalidCommentFieldName}!void {
+        for (field) |byte| {
+            if (byte == '=') return;
+            if (byte < 0x20 or byte > 0x7e) return error.InvalidCommentFieldName;
+        }
     }
 
     /// Reads a 32-bit little-endian length and the string that follows it, and
@@ -751,9 +800,15 @@ test "StreamInfo.read rejects a truncated stream" {
 }
 
 test "Padding.skip discards the block body" {
-    var reader: std.Io.Reader = .fixed(&(@as([5]u8, @splat(0xff)) ++ [_]u8{'X'}));
-    try Padding.skip(&reader, 5);
+    var reader: std.Io.Reader = .fixed(&(@as([600]u8, @splat(0)) ++ [_]u8{'X'}));
+    try Padding.skip(&reader, 600);
     try std.testing.expectEqual(@as(u8, 'X'), try reader.takeByte());
+}
+
+test "Padding.skip rejects a byte that is not zero" {
+    // The non-zero byte is the last one, past the first chunk that `skip` reads.
+    var reader: std.Io.Reader = .fixed(&(@as([599]u8, @splat(0)) ++ [_]u8{0x01}));
+    try std.testing.expectError(error.InvalidPadding, Padding.skip(&reader, 600));
 }
 
 test "Application.read parses the id and owns the data" {
@@ -784,6 +839,46 @@ test "SeekTable.read parses seek points" {
     try std.testing.expectEqual(@as(u16, 4096), table.points[0].frame_samples);
 }
 
+/// Builds a SEEKTABLE block body with the given sample numbers. The other fields
+/// of every point are zero.
+fn testSeekTableBody(comptime sample_numbers: []const u64) [sample_numbers.len * SeekTable.point_size]u8 {
+    var body: [sample_numbers.len * SeekTable.point_size]u8 = @splat(0);
+    for (sample_numbers, 0..) |sample_number, i| {
+        std.mem.writeInt(u64, body[i * SeekTable.point_size ..][0..8], sample_number, .big);
+    }
+    return body;
+}
+
+test "SeekTable.read accepts ascending points followed by placeholders" {
+    const placeholder = std.math.maxInt(u64);
+    const body = comptime testSeekTableBody(&.{ 0, 4096, 8192, placeholder, placeholder });
+    var reader: std.Io.Reader = .fixed(&body);
+    const table = try SeekTable.read(&reader, std.testing.allocator, body.len);
+    defer table.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 5), table.points.len);
+    try std.testing.expectEqual(@as(u64, 8192), table.points[2].sample_number);
+    try std.testing.expectEqual(@as(u64, placeholder), table.points[4].sample_number);
+}
+
+test "SeekTable.read rejects points in descending order" {
+    const body = comptime testSeekTableBody(&.{ 4096, 0 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
+}
+
+test "SeekTable.read rejects a repeated sample number" {
+    const body = comptime testSeekTableBody(&.{ 0, 4096, 4096 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
+}
+
+test "SeekTable.read rejects a point after a placeholder" {
+    const body = comptime testSeekTableBody(&.{ 0, std.math.maxInt(u64), 4096 });
+    var reader: std.Io.Reader = .fixed(&body);
+    try std.testing.expectError(error.InvalidSeekPointOrder, SeekTable.read(&reader, std.testing.allocator, body.len));
+}
+
 test "VorbisComment.read parses the vendor string and comments" {
     var reader: std.Io.Reader = .fixed(&[_]u8{
         4, 0, 0, 0, 't', 'e', 's', 't', // vendor
@@ -798,6 +893,36 @@ test "VorbisComment.read parses the vendor string and comments" {
     try std.testing.expectEqualStrings("test", comment.vendor);
     try std.testing.expectEqual(@as(usize, 1), comment.comments.len);
     try std.testing.expectEqualStrings("TITLE=x", comment.comments[0]);
+}
+
+test "VorbisComment.read rejects a field name outside 0x20-0x7E" {
+    const names = [_][]const u8{ "\xff\xfe\xfd", "TI\x1fTLE=x", "TITLE\x7f=x", "T\xc3\x8fTLE=x", "\x00=x" };
+    for (names) |field| {
+        var buffer: [32]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(testCommentBody(&buffer, field));
+        try std.testing.expectError(error.InvalidCommentFieldName, VorbisComment.read(&reader, std.testing.allocator));
+    }
+}
+
+test "VorbisComment.read accepts any field contents and the bounds of the name range" {
+    const fields = [_][]const u8{ " ~=x", "TITLE=a=b", "TITLE=\xc3\xa9\n\x00", "=x", "TITLE", "" };
+    for (fields) |field| {
+        var buffer: [32]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(testCommentBody(&buffer, field));
+        const comment = try VorbisComment.read(&reader, std.testing.allocator);
+        defer comment.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(field, comment.comments[0]);
+    }
+}
+
+/// Writes a VORBIS_COMMENT body with an empty vendor string and the single
+/// comment `field` into `buffer`, and returns it.
+fn testCommentBody(buffer: []u8, field: []const u8) []const u8 {
+    @memset(buffer[0..4], 0);
+    std.mem.writeInt(u32, buffer[4..8], 1, .little);
+    std.mem.writeInt(u32, buffer[8..12], @intCast(field.len), .little);
+    @memcpy(buffer[12..][0..field.len], field);
+    return buffer[0 .. 12 + field.len];
 }
 
 test "VorbisComment.read rejects a comment count that no block can hold" {
