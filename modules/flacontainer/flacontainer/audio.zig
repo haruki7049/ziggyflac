@@ -256,24 +256,25 @@ pub const BitWriter = struct {
     /// Writes the low `n` bits (0-64) of `value`, most-significant bit first.
     /// Bits of `value` above the low `n` are ignored.
     pub fn writeBits(self: *BitWriter, value: u64, n: u7) Error!void {
-        var remaining: u7 = n;
-        while (remaining > 0) {
-            const free: u4 = 8 - self.bits_filled;
-            const take: u4 = @intCast(@min(remaining, free));
-            // Take the next `take` bits below the ones already written.
-            const shift: u6 = @intCast(remaining - take);
-            const chunk: u16 = @intCast((value >> shift) & ((@as(u64, 1) << take) - 1));
+        // Up to 7 bits are held back, so at most 56 new ones join them in a
+        // `u64`. Longer values are written in two parts.
+        if (n > 56) {
+            try self.writeBits(value >> 56, n - 56);
+            return self.writeBits(value, 56);
+        }
+        const mask = (@as(u64, 1) << @intCast(n)) - 1;
+        const pending = (@as(u64, self.current_byte) << @intCast(n)) | (value & mask);
+        var count: u7 = @as(u7, self.bits_filled) + n;
 
-            self.current_byte = @intCast((@as(u16, self.current_byte) << take) | chunk);
-            self.bits_filled += take;
-            remaining -= take;
-
-            if (self.bits_filled == 8) {
-                try self.bytes.append(self.allocator, self.current_byte);
-                self.current_byte = 0;
-                self.bits_filled = 0;
+        if (count >= 8) {
+            try self.bytes.ensureUnusedCapacity(self.allocator, count / 8);
+            while (count >= 8) {
+                count -= 8;
+                self.bytes.appendAssumeCapacity(@truncate(pending >> @intCast(count)));
             }
         }
+        self.current_byte = @intCast(pending & ((@as(u64, 1) << @intCast(count)) - 1));
+        self.bits_filled = @intCast(count);
     }
 
     /// Writes the low `n` bits (1-64) of `value` as a two's-complement
@@ -453,8 +454,16 @@ pub const Residual = struct {
         for (self.values) |value| {
             const folded = try foldResidualValue(value);
             // Unary quotient, then the `parameter` low bits (Section 9.2.7.2).
-            try bits.writeUnary(folded >> parameter);
-            try bits.writeBits(folded, parameter);
+            const quotient = folded >> parameter;
+            if (quotient < @as(u6, 63) - parameter) {
+                // The unary code and the low bits fit in one write.
+                const stop_bit = @as(u64, 1) << parameter;
+                const code = stop_bit | (folded & (stop_bit - 1));
+                try bits.writeBits(code, @intCast(quotient + 1 + parameter));
+            } else {
+                try bits.writeUnary(quotient);
+                try bits.writeBits(folded, parameter);
+            }
         }
     }
 
@@ -679,15 +688,34 @@ pub const SubframeBody = union(enum) {
         switch (self) {
             .verbatim => |samples| {
                 if (samples.len != block_size) return error.BlockSizeMismatch;
-                for (samples) |sample| try bits.writeSignedBits(sample, sample_width);
+                try writeSamples(bits, samples, sample_width);
             },
             .fixed => |fixed| {
                 if (fixed.warmup.len + fixed.residual.values.len != block_size) return error.BlockSizeMismatch;
-                for (fixed.warmup) |sample| try bits.writeSignedBits(sample, sample_width);
+                try writeSamples(bits, fixed.warmup, sample_width);
                 try fixed.residual.write(bits);
             },
             .constant, .lpc => return error.UnsupportedSubframeType,
         }
+    }
+
+    /// Writes `samples` unencoded, each `sample_width` bits wide (RFC 9639
+    /// Section 9.2.3). Samples of whole bytes that start on a byte boundary
+    /// are copied to the buffer directly, without going through the bits.
+    fn writeSamples(bits: *BitWriter, samples: []const i64, sample_width: u7) BitWriter.Error!void {
+        if (bits.bits_filled == 0) switch (sample_width) {
+            inline 8, 16, 24, 32 => |width| {
+                const size = width / 8;
+                const out = try bits.bytes.addManyAsSlice(bits.allocator, samples.len * size);
+                for (samples, 0..) |sample, index| {
+                    const two_complement: u64 = @bitCast(sample);
+                    std.mem.writeInt(@Int(.unsigned, width), out[index * size ..][0..size], @truncate(two_complement), .big);
+                }
+                return;
+            },
+            else => {},
+        };
+        for (samples) |sample| try bits.writeSignedBits(sample, sample_width);
     }
 
     /// Reads `order` warmup samples of a FIXED or LPC subframe (RFC 9639
@@ -1569,6 +1597,96 @@ test "BitWriter round-trips unsigned and signed values through BitReader" {
     try std.testing.expectEqual(@as(i64, -1), try bits.readSignedBits(1));
     try std.testing.expectEqual(@as(i64, -123456), try bits.readSignedBits(20));
     try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), try bits.readSignedBits(64));
+}
+
+test "BitWriter writes every width at every bit offset" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(9639);
+    const random = prng.random();
+
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    var writer = BitWriter{ .bytes = &bytes, .allocator = allocator };
+    // The expected output, built one bit at a time.
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    var bit_count: usize = 0;
+
+    for (0..8) |offset| {
+        for (0..65) |width| {
+            for ([_]struct { u64, u7 }{
+                .{ random.int(u64), @intCast(offset) },
+                .{ random.int(u64), @intCast(width) },
+            }) |write| {
+                const value, const n = write;
+                try writer.writeBits(value, n);
+                for (0..n) |index| {
+                    const bit: u8 = @truncate((value >> @intCast(n - 1 - index)) & 1);
+                    if (bit_count % 8 == 0) try expected.append(allocator, 0);
+                    expected.items[bit_count / 8] |= bit << @intCast(7 - bit_count % 8);
+                    bit_count += 1;
+                }
+            }
+        }
+    }
+    try writer.alignToByte();
+    try std.testing.expectEqualSlices(u8, expected.items, bytes.items);
+}
+
+test "SubframeBody.write stores VERBATIM samples the same with and without byte alignment" {
+    const allocator = std.testing.allocator;
+    var samples = [_]i64{ 0, 1, -1, 127, -128, 0x123456, -0x123456, std.math.maxInt(i32), std.math.minInt(i32) };
+    const body = SubframeBody{ .verbatim = &samples };
+
+    for ([_]u7{ 8, 12, 16, 17, 20, 24, 32, 33 }) |width| {
+        for (0..8) |offset| {
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(allocator);
+            var writer = BitWriter{ .bytes = &bytes, .allocator = allocator };
+            try writer.writeBits(0, @intCast(offset));
+            try body.write(&writer, width, samples.len);
+            try writer.alignToByte();
+
+            var expected: std.ArrayList(u8) = .empty;
+            defer expected.deinit(allocator);
+            var reference = BitWriter{ .bytes = &expected, .allocator = allocator };
+            try reference.writeBits(0, @intCast(offset));
+            for (samples) |sample| try reference.writeSignedBits(sample, width);
+            try reference.alignToByte();
+
+            try std.testing.expectEqualSlices(u8, expected.items, bytes.items);
+        }
+    }
+}
+
+test "Residual.write codes short and long quotients alike" {
+    const allocator = std.testing.allocator;
+    // With a parameter of 0 the quotient is the folded value itself, so these
+    // cover codes from 1 bit to far more than one write can hold.
+    var values = [_]i32{ 0, -1, 1, 30, -31, 31, -32, 32, -33, 100, -100 };
+
+    for ([_]u5{ 0, 1, 5, 14, 15, 30 }) |parameter| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        var writer = BitWriter{ .bytes = &bytes, .allocator = allocator };
+        try (Residual{ .values = &values, .rice_parameter = parameter }).write(&writer);
+        try writer.alignToByte();
+
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(allocator);
+        var reference = BitWriter{ .bytes = &expected, .allocator = allocator };
+        try reference.writeBits(@intFromBool(parameter > 14), 2);
+        try reference.writeBits(0, 4);
+        try reference.writeBits(parameter, if (parameter > 14) 5 else 4);
+        for (values) |value| {
+            const folded = try foldResidualValue(value);
+            try reference.writeUnary(folded >> parameter);
+            try reference.writeBits(folded, parameter);
+        }
+        try reference.alignToByte();
+
+        try std.testing.expectEqualSlices(u8, expected.items, bytes.items);
+    }
 }
 
 test "Frame.read rejects padding bits that are not zero" {
