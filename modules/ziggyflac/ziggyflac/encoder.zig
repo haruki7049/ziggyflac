@@ -4,7 +4,7 @@ const audio = flacontainer.audio;
 const metadata = flacontainer.metadata;
 const md5 = @import("./md5.zig");
 
-/// How `encode` codes each subframe (RFC 9639 Section 9.2).
+/// How each subframe is coded (RFC 9639 Section 9.2).
 pub const SubframeMode = enum {
     /// Store every sample unencoded (Section 9.2.4). The simplest correct
     /// encoding: no residual coding, and no limit on sample values.
@@ -17,7 +17,7 @@ pub const SubframeMode = enum {
     fixed0,
 };
 
-/// Which values `encode` puts into the STREAMINFO block (RFC 9639 Section 8.2).
+/// Which values are put into the STREAMINFO block (RFC 9639 Section 8.2).
 pub const StreamInfoMode = enum {
     /// Fill in the minimum and maximum frame size, the total number of
     /// samples, and the MD5 signature of the unencoded audio.
@@ -59,11 +59,23 @@ pub const Options = struct {
     stream_info_mode: StreamInfoMode,
 };
 
-/// Errors returned by `encode`.
-pub const EncodeError = std.mem.Allocator.Error ||
+/// Errors returned by `encodeSource`.
+pub const SourceError = std.mem.Allocator.Error ||
     std.Io.Writer.Error ||
     metadata.StreamInfo.WriteError ||
     audio.Frame.WriteError ||
+    metadata.Block.WriteError ||
+    error{
+        /// The stream has more frames than a frame number can count: a frame
+        /// number is at most 31 bits (RFC 9639 Section 9.1.5).
+        TooManyFrames,
+        /// A frame is larger than STREAMINFO's 24-bit frame size can describe
+        /// (RFC 9639 Section 8.2).
+        FrameTooLarge,
+    };
+
+/// Errors returned by `encode`.
+pub const EncodeError = SourceError ||
     error{
         /// There are no channels, or more than 8 (RFC 9639 Section 8.2).
         InvalidChannelCount,
@@ -83,37 +95,13 @@ pub const EncodeError = std.mem.Allocator.Error ||
         /// The stream has more samples than STREAMINFO's 36-bit total can
         /// count (RFC 9639 Section 8.2).
         TooManySamples,
-        /// The stream has more frames than a frame number can count: a frame
-        /// number is at most 31 bits (RFC 9639 Section 9.1.5).
-        TooManyFrames,
-        /// A frame is larger than STREAMINFO's 24-bit frame size can describe
-        /// (RFC 9639 Section 8.2).
-        FrameTooLarge,
     };
 
-/// Encodes planar PCM `samples` as a complete FLAC stream and writes it to
-/// `writer`: the `fLaC` marker, a STREAMINFO block, and the audio frames
-/// (RFC 9639 Section 6). The stream has a fixed block size (Section 4.1),
-/// independent channel assignment (Section 9.1.3), no wasted bits
-/// (Section 9.2.2), and no metadata block other than STREAMINFO. Compression
-/// is not a goal: the output is merely a correct stream that decodes to
-/// exactly `samples`.
-///
-/// `samples[channel]` holds every sample of that channel across the whole
-/// stream, in playback order, the same layout as `stream.DecodedFrame.samples`.
-/// Every channel must hold the same number of samples, at least one.
-///
-/// `writer` only ever receives sequential writes, so it may be a file, a
-/// socket, or a buffer alike.
-///
-/// Each frame is written as soon as it is encoded, and `allocator` only has to
-/// hold one frame at a time, except with `SubframeMode.fixed0` together with
-/// `StreamInfoMode.complete`: STREAMINFO precedes the frames but holds their
-/// sizes, which are only known once they are encoded, so the whole stream is
-/// encoded in memory and only then written.
-///
-/// Invalid input is rejected before anything is written. After any other
-/// error, `writer` may have received a partial stream.
+/// Encodes planar PCM `samples` (`samples[channel][index]`) as a FLAC stream
+/// with no metadata block other than STREAMINFO. Every channel must hold the
+/// same number of samples, at least one. Invalid input is rejected before
+/// anything is written. This is `encodeSource` for samples that are already
+/// planar integers, which is what the tests of the encoder use.
 pub fn encode(
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
@@ -122,10 +110,53 @@ pub fn encode(
 ) EncodeError!void {
     try validate(samples, options);
 
-    const total_samples = samples[0].len;
+    var source: PlanarSource = .{ .samples = samples };
+    try encodeSource(allocator, writer, &source, samples.len, samples[0].len, &.{}, options);
+}
+
+/// A sample source over planar samples that are all in memory.
+const PlanarSource = struct {
+    samples: []const []const i64,
+    buffer: [8][]const i64 = undefined,
+
+    fn block(self: *PlanarSource, start: usize, length: usize) []const []const i64 {
+        for (self.samples, self.buffer[0..self.samples.len]) |channel, *slice| slice.* = channel[start..][0..length];
+        return self.buffer[0..self.samples.len];
+    }
+};
+
+/// Encodes a FLAC stream and writes it to `writer`: the `fLaC` marker, a
+/// STREAMINFO block, `blocks` in their order, and the audio frames (RFC 9639
+/// Section 6). The stream has a fixed block size (Section 4.1), independent
+/// channel assignment (Section 9.1.3), and no wasted bits (Section 9.2.2).
+///
+/// `source.block(start, length)` must return the planar samples of `channels`
+/// channels from index `start`, each a signed integer in the range of
+/// `options.bits_per_sample`. The result only has to stay valid until the next
+/// call. `total_samples` is the number of samples of each channel, and may be
+/// 0, which gives a stream without frames.
+///
+/// A SEEKTABLE among `blocks` is not copied: its points are recomputed for the
+/// frames written here (see `planSeekPoints`).
+///
+/// The caller checks `channels`, `options`, the samples, and `blocks`.
+///
+/// `writer` only ever receives sequential writes. Each frame is written as soon
+/// as it is encoded, except with `SubframeMode.fixed0` when something before the
+/// frames depends on their sizes: STREAMINFO with `StreamInfoMode.complete`, or
+/// a seek point. The whole stream is then encoded in memory first.
+pub fn encodeSource(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    source: anytype,
+    channels: usize,
+    total_samples: usize,
+    blocks: []const metadata.Block,
+    options: Options,
+) SourceError!void {
     const block_size: usize = options.block_size;
-    const frame_count = (total_samples + block_size - 1) / block_size;
-    if (frame_count - 1 > std.math.maxInt(u31)) return error.TooManyFrames;
+    const frame_count = total_samples / block_size + @intFromBool(total_samples % block_size != 0);
+    if (frame_count > @as(u64, std.math.maxInt(u31)) + 1) return error.TooManyFrames;
 
     var stream_info = metadata.StreamInfo{
         .min_block_size = options.block_size,
@@ -133,23 +164,40 @@ pub fn encode(
         .min_frame_size = 0,
         .max_frame_size = 0,
         .sample_rate = options.sample_rate,
-        .channels = @intCast(samples.len),
+        .channels = @intCast(channels),
         .bits_per_sample = options.bits_per_sample,
         .total_samples = 0,
         .md5_signature = @splat(0),
     };
 
+    // The points of the SEEKTABLE to write, if `blocks` has one. The first
+    // `seek_used` of them are real; their offsets are not known yet.
+    var seek_points: ?[]metadata.SeekPoint = null;
+    defer if (seek_points) |points| allocator.free(points);
+    var seek_used: usize = 0;
+    for (blocks) |block| switch (block) {
+        .seek_table => |table| {
+            seek_points = try allocator.alloc(metadata.SeekPoint, table.points.len);
+            seek_used = planSeekPoints(seek_points.?, table.points, total_samples, block_size);
+        },
+        else => {},
+    };
+    // How many points have their offset.
+    var seek_done: usize = 0;
+
     // Encoded frames that are not written yet.
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(allocator);
 
-    // The frame sizes come before the frames. Those of VERBATIM frames are
-    // known up front; those of FIXED frames only after encoding every one.
-    const buffered = options.stream_info_mode == .complete and options.subframe_mode == .fixed0;
-    if (options.stream_info_mode == .complete) {
+    // The frame sizes and the seek points come before the frames. The sizes of
+    // VERBATIM frames are known up front; those of FIXED frames only after
+    // encoding every one.
+    const complete = options.stream_info_mode == .complete;
+    const buffered = options.subframe_mode == .fixed0 and (complete or seek_used > 0);
+    if (complete) {
         stream_info.total_samples = @intCast(total_samples);
-        stream_info.md5_signature = md5Signature(samples, options.bits_per_sample);
-        if (!buffered) {
+        stream_info.md5_signature = md5Signature(source, total_samples, block_size, options.bits_per_sample);
+        if (!buffered and frame_count > 0) {
             // Full frames differ only in the length of the coded number,
             // which never shrinks as the number grows, so the first and the
             // last full frame bound them all. The last frame of the stream
@@ -158,7 +206,7 @@ pub fn encode(
             var max_frame_size: usize = 0;
             for ([_]usize{ 0, frame_count -| 2, frame_count - 1 }) |index| {
                 const length = @min(block_size, total_samples - index * block_size);
-                const header = frameHeader(samples.len, length, @intCast(index), options);
+                const header = frameHeader(channels, length, @intCast(index), options);
                 const frame_size = try verbatimFrameSize(allocator, &pending, header, options.bits_per_sample);
                 min_frame_size = @min(min_frame_size, frame_size);
                 max_frame_size = @max(max_frame_size, frame_size);
@@ -168,7 +216,23 @@ pub fn encode(
             stream_info.max_frame_size = std.math.cast(u24, max_frame_size) orelse return error.FrameTooLarge;
         }
     }
-    if (!buffered) try writeStreamStart(writer, stream_info);
+    if (!buffered) {
+        // Only VERBATIM frames have seek points here.
+        var offset: u64 = 0;
+        var index: usize = 0;
+        while (seek_done < seek_used) : (index += 1) {
+            const point = &seek_points.?[seek_done];
+            if (point.sample_number == index * block_size) {
+                point.stream_offset = offset;
+                seek_done += 1;
+            }
+            const length = @min(block_size, total_samples - index * block_size);
+            const header = frameHeader(channels, length, @intCast(index), options);
+            offset += try verbatimFrameSize(allocator, &pending, header, options.bits_per_sample);
+        }
+        pending.clearRetainingCapacity();
+        try writeStreamStart(writer, stream_info, blocks, seek_points);
+    }
 
     var min_frame_size: usize = std.math.maxInt(usize);
     var max_frame_size: usize = 0;
@@ -180,7 +244,12 @@ pub fn encode(
     }) {
         const length = @min(block_size, total_samples - start);
         const frame_start = pending.items.len;
-        try encodeFrame(allocator, &pending, samples, start, length, frame_number, options);
+        if (seek_done < seek_used and seek_points.?[seek_done].sample_number == start) {
+            // Only reached when `buffered`, so `pending` holds every frame.
+            seek_points.?[seek_done].stream_offset = frame_start;
+            seek_done += 1;
+        }
+        try encodeFrame(allocator, &pending, source.block(start, length), length, frame_number, options);
 
         if (buffered) {
             const frame_size = pending.items.len - frame_start;
@@ -193,23 +262,68 @@ pub fn encode(
     }
 
     if (buffered) {
-        stream_info.min_frame_size = std.math.cast(u24, min_frame_size) orelse return error.FrameTooLarge;
-        stream_info.max_frame_size = std.math.cast(u24, max_frame_size) orelse return error.FrameTooLarge;
-        try writeStreamStart(writer, stream_info);
+        if (complete and frame_count > 0) {
+            stream_info.min_frame_size = std.math.cast(u24, min_frame_size) orelse return error.FrameTooLarge;
+            stream_info.max_frame_size = std.math.cast(u24, max_frame_size) orelse return error.FrameTooLarge;
+        }
+        try writeStreamStart(writer, stream_info, blocks, seek_points);
         try writer.writeAll(pending.items);
     }
 }
 
-/// Writes what precedes the frames: the `fLaC` marker and the STREAMINFO block
-/// (RFC 9639 Sections 6 and 8.2).
-fn writeStreamStart(writer: *std.Io.Writer, stream_info: metadata.StreamInfo) EncodeError!void {
+/// Fills `out`, which is as long as `points`, with the SEEKTABLE of a stream of
+/// `total_samples` samples in frames of `block_size` (RFC 9639 Section 8.5.1),
+/// and returns how many of its points are real. Each point of `points` moves to
+/// the frame that holds its sample. A point that would repeat the frame of the
+/// one before it, or whose sample is past the end, becomes a placeholder, which
+/// goes to the end of the table, so the table keeps its size. The offsets of the
+/// real points are left 0.
+fn planSeekPoints(
+    out: []metadata.SeekPoint,
+    points: []const metadata.SeekPoint,
+    total_samples: usize,
+    block_size: usize,
+) usize {
+    @memset(out, .{ .sample_number = std.math.maxInt(u64), .stream_offset = 0, .frame_samples = 0 });
+    var used: usize = 0;
+    for (points) |point| {
+        // The points ascend, with the placeholders last.
+        if (point.sample_number >= total_samples) break;
+        const first: usize = @intCast(point.sample_number - point.sample_number % block_size);
+        if (used > 0 and out[used - 1].sample_number == first) continue;
+        out[used] = .{
+            .sample_number = first,
+            .stream_offset = 0,
+            .frame_samples = @intCast(@min(block_size, total_samples - first)),
+        };
+        used += 1;
+    }
+    return used;
+}
+
+/// Writes what precedes the frames: the `fLaC` marker, the STREAMINFO block,
+/// and `blocks`, with the points of a SEEKTABLE replaced by `seek_points`
+/// (RFC 9639 Sections 6 and 8).
+fn writeStreamStart(
+    writer: *std.Io.Writer,
+    stream_info: metadata.StreamInfo,
+    blocks: []const metadata.Block,
+    seek_points: ?[]metadata.SeekPoint,
+) SourceError!void {
     try flacontainer.writeMarker(writer);
     try (metadata.Header{
-        .is_last = true,
+        .is_last = blocks.len == 0,
         .block_type = .stream_info,
         .length = metadata.StreamInfo.body_length,
     }).write(writer);
     try stream_info.write(writer);
+    for (blocks, 0..) |block, i| {
+        const written: metadata.Block = switch (block) {
+            .seek_table => .{ .seek_table = .{ .points = seek_points.? } },
+            else => block,
+        };
+        try written.write(writer, i == blocks.len - 1);
+    }
 }
 
 /// Checks everything `encode` relies on before any output is produced.
@@ -234,17 +348,16 @@ fn validate(samples: []const []const i64, options: Options) EncodeError!void {
     }
 }
 
-/// Appends the frame holding `length` samples from index `start` of every
-/// channel to `out`.
+/// Appends the frame holding `length` samples of every channel of `samples` to
+/// `out`.
 fn encodeFrame(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     samples: []const []const i64,
-    start: usize,
     length: usize,
     frame_number: u36,
     options: Options,
-) EncodeError!void {
+) SourceError!void {
     const subframes = try allocator.alloc(audio.Subframe, samples.len);
     var built: usize = 0;
     defer {
@@ -252,7 +365,7 @@ fn encodeFrame(
         allocator.free(subframes);
     }
     for (samples) |channel| {
-        subframes[built] = try buildSubframe(allocator, channel[start..][0..length], options.subframe_mode);
+        subframes[built] = try buildSubframe(allocator, channel, options.subframe_mode);
         built += 1;
     }
 
@@ -291,7 +404,7 @@ fn verbatimFrameSize(
     scratch: *std.ArrayList(u8),
     header: audio.FrameHeader,
     bits_per_sample: u6,
-) EncodeError!usize {
+) SourceError!usize {
     scratch.clearRetainingCapacity();
     try header.write(allocator, scratch);
     // Each subframe is an 8-bit header (Section 9.2.1) and the samples, with
@@ -305,7 +418,7 @@ fn verbatimFrameSize(
 /// Builds the subframe for one channel's `block` of samples. A VERBATIM
 /// subframe borrows `block` instead of copying it, so the returned subframe
 /// must be freed with `freeSubframe`, not `Subframe.deinit`.
-fn buildSubframe(allocator: std.mem.Allocator, block: []const i64, mode: SubframeMode) EncodeError!audio.Subframe {
+fn buildSubframe(allocator: std.mem.Allocator, block: []const i64, mode: SubframeMode) SourceError!audio.Subframe {
     if (mode == .fixed0 and fitsResidualRange(block)) {
         const values = try allocator.alloc(i32, block.len);
         errdefer allocator.free(values);
@@ -378,10 +491,14 @@ pub fn riceParameter(values: []const i32) u5 {
     return best;
 }
 
-/// The MD5 signature of the unencoded audio (RFC 9639 Section 8.2).
-fn md5Signature(samples: []const []const i64, bits_per_sample: u6) [16]u8 {
+/// The MD5 signature of the unencoded audio (RFC 9639 Section 8.2), read from
+/// `source` one block at a time.
+fn md5Signature(source: anytype, total_samples: usize, block_size: usize, bits_per_sample: u6) [16]u8 {
     var hasher = std.crypto.hash.Md5.init(.{});
-    md5.update(&hasher, samples, bits_per_sample);
+    var start: usize = 0;
+    while (start < total_samples) : (start += block_size) {
+        md5.update(&hasher, source.block(start, @min(block_size, total_samples - start)), bits_per_sample);
+    }
 
     var signature: [16]u8 = undefined;
     hasher.final(&signature);

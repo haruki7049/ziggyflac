@@ -1,12 +1,11 @@
-//! Interoperability tests: streams written by `ziggyflac.encoder.encode` are
+//! Interoperability tests: streams written by `ziggyflac.Flac(T).write` are
 //! decoded by the reference `flac` decoder, and the PCM it writes is compared
-//! with the samples that were encoded. In the other direction, a seek table
-//! written by the reference `flac` encoder is read back by
-//! `ziggyflac.stream.Decoder`, and so are the sample rates that it writes into
-//! frame headers.
+//! with the samples that were written. In the other direction, files written by
+//! the reference `flac` encoder, with its seek table, tags, and sample rates,
+//! are read back by `ziggyflac.Flac(T).read` and written again.
 //!
-//! The encoder is otherwise only checked against this repository's own
-//! decoder, so a stream that both misread in the same way would go unnoticed.
+//! `write` is otherwise only checked against this repository's own reader, so a
+//! stream that both misread in the same way would go unnoticed.
 //! `flac` checks the frame CRCs and, when STREAMINFO carries one, the MD5
 //! signature of the audio, so a stream it accepts is well formed.
 //!
@@ -22,10 +21,14 @@
 //! - Layer C: every content kind x length kind, applied to every Layer A case.
 //! - Layer D: a fixed-seed pseudo-random sample of further combinations.
 const std = @import("std");
+const flacontainer = @import("flacontainer");
 const ziggyflac = @import("ziggyflac");
 const build_options = @import("build_options");
 
-const encoder = ziggyflac.encoder;
+const SubframeMode = ziggyflac.SubframeMode;
+const StreamInfoMode = ziggyflac.StreamInfoMode;
+/// f64 keeps every integer sample up to 32 bits.
+const Flac = ziggyflac.Flac(f64);
 
 /// What the samples of a test stream contain.
 const Content = enum { silence, max, min, noise, ramp };
@@ -40,14 +43,14 @@ const Length = enum {
     short_last_frame,
 };
 
-/// One encoder run to be checked against `flac`.
+/// One `write` to be checked against `flac`.
 const Case = struct {
     channels: u4 = baseline.channels,
     bits_per_sample: u6 = baseline.bits_per_sample,
     block_size: u16 = baseline.block_size,
     sample_rate: u20 = baseline.sample_rate,
-    subframe_mode: encoder.SubframeMode = .fixed0,
-    stream_info_mode: encoder.StreamInfoMode = .complete,
+    subframe_mode: SubframeMode = .fixed0,
+    stream_info_mode: StreamInfoMode = .complete,
     content: Content = .noise,
     length: Length = .short_last_frame,
     /// Seeds the pseudo-random content.
@@ -84,8 +87,17 @@ const uncommon_sample_rates = [_]u20{ 1, 11025, 12340, 37000, 65535, 255000, 256
 /// ... and rates that are written as a reference to STREAMINFO.
 const referenced_sample_rates = [_]u20{ 65537, 655360, 1048575 };
 
-const subframe_modes = [_]encoder.SubframeMode{ .verbatim, .fixed0 };
-const stream_info_modes = [_]encoder.StreamInfoMode{ .complete, .unknown };
+const subframe_modes = [_]SubframeMode{ .verbatim, .fixed0 };
+const stream_info_modes = [_]StreamInfoMode{ .complete, .unknown };
+
+/// The SEEKTABLE among the metadata of `flac`.
+fn seekTable(flac: Flac) flacontainer.metadata.SeekTable {
+    for (flac.metadata) |block| switch (block) {
+        .seek_table => |table| return table,
+        else => {},
+    };
+    @panic("no SEEKTABLE");
+}
 
 /// Prints the case that failed, so that a failure can be reproduced.
 fn reportFailure(case: Case) void {
@@ -161,9 +173,39 @@ fn freeSamples(allocator: std.mem.Allocator, samples: [][]i64) void {
     allocator.free(samples);
 }
 
-/// Encodes `case`, has `flac` decode the stream, and compares the PCM it
-/// writes with the samples that were encoded. The stream is also decoded by
-/// `ziggyflac.stream.Decoder`, which must accept what `flac` accepts here.
+/// Writes planar integer `samples` with `Flac.write`, as `case` says, with the
+/// metadata `blocks`. Free the result with `allocator`.
+fn writeCase(
+    allocator: std.mem.Allocator,
+    samples: []const []const i64,
+    case: Case,
+) ![]u8 {
+    const max: f64 = @floatFromInt(maxSample(case.bits_per_sample));
+    const interleaved = try allocator.alloc(f64, samples.len * samples[0].len);
+    defer allocator.free(interleaved);
+    for (samples, 0..) |channel, c| {
+        for (channel, 0..) |sample, i| interleaved[i * samples.len + c] = @as(f64, @floatFromInt(sample)) / max;
+    }
+
+    var written: std.Io.Writer.Allocating = .init(allocator);
+    errdefer written.deinit();
+    try Flac.init(.{
+        .sample_rate = case.sample_rate,
+        .channels = @intCast(samples.len),
+        .bits = case.bits_per_sample,
+        .samples = interleaved,
+    }).write(&written.writer, .{
+        .allocator = allocator,
+        .block_size = case.block_size,
+        .subframe_mode = case.subframe_mode,
+        .stream_info_mode = case.stream_info_mode,
+    });
+    return written.toOwnedSlice();
+}
+
+/// Writes `case`, has `flac` decode the stream, and compares the PCM it writes
+/// with the samples that were written. The stream is also read by `Flac.read`,
+/// which must accept what `flac` accepts here.
 /// `dir` holds the temporary files.
 fn checkCase(dir: std.Io.Dir, case: Case) !void {
     errdefer reportFailure(case);
@@ -173,16 +215,9 @@ fn checkCase(dir: std.Io.Dir, case: Case) !void {
     const samples = try generateSamples(allocator, case);
     defer freeSamples(allocator, samples);
 
-    var encoded: std.Io.Writer.Allocating = .init(allocator);
-    defer encoded.deinit();
-    try encoder.encode(allocator, &encoded.writer, @ptrCast(samples), .{
-        .sample_rate = case.sample_rate,
-        .bits_per_sample = case.bits_per_sample,
-        .block_size = case.block_size,
-        .subframe_mode = case.subframe_mode,
-        .stream_info_mode = case.stream_info_mode,
-    });
-    try dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
+    const encoded = try writeCase(allocator, @ptrCast(samples), case);
+    defer allocator.free(encoded);
+    try dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded });
 
     // WAVE output is used because raw output only supports 8, 16, 24, and 32
     // bits per sample. WAVE has no such limit: a sample is stored in the
@@ -207,27 +242,25 @@ fn checkCase(dir: std.Io.Dir, case: Case) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expect(std.mem.eql(u8, expected, actual));
 
-    try checkDecoder(encoded.written(), samples);
+    try checkRead(encoded, samples);
 }
 
-/// Decodes `bytes` with `ziggyflac.stream.Decoder` and compares the samples of
-/// every frame with `expected`.
-fn checkDecoder(bytes: []const u8, expected: []const []const i64) !void {
+/// Reads `bytes` with `Flac.read` and compares the samples with the planar
+/// integers `expected`.
+fn checkRead(bytes: []const u8, expected: []const []const i64) !void {
     const allocator = std.testing.allocator;
     var reader: std.Io.Reader = .fixed(bytes);
-    var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
-    defer decoder.deinit();
+    const flac = try Flac.read(allocator, &reader);
+    defer flac.deinit(allocator);
 
-    var decoded: usize = 0;
-    while (try decoder.next()) |frame| {
-        defer frame.deinit(allocator);
-        const length = frame.samples[0].len;
-        for (expected, frame.samples) |channel, samples| {
-            try std.testing.expectEqualSlices(i64, channel[decoded..][0..length], samples);
+    try std.testing.expectEqual(expected.len, flac.channels);
+    try std.testing.expectEqual(expected.len * expected[0].len, flac.samples.len);
+    const max: f64 = @floatFromInt(maxSample(@intCast(flac.bits)));
+    for (expected, 0..) |channel, c| {
+        for (channel, 0..) |sample, i| {
+            try std.testing.expectEqual(@as(f64, @floatFromInt(sample)) / max, flac.samples[i * expected.len + c]);
         }
-        decoded += length;
     }
-    try std.testing.expectEqual(expected[0].len, decoded);
 }
 
 /// The contents of the `data` chunk of a WAVE file.
@@ -371,8 +404,8 @@ test "Layer D: a fixed-seed pseudo-random sample of further combinations" {
                 random.intRangeAtMost(u20, 1, std.math.maxInt(u20))
             else
                 coded_sample_rates[random.uintLessThan(usize, coded_sample_rates.len)],
-            .subframe_mode = random.enumValue(encoder.SubframeMode),
-            .stream_info_mode = random.enumValue(encoder.StreamInfoMode),
+            .subframe_mode = random.enumValue(SubframeMode),
+            .stream_info_mode = random.enumValue(StreamInfoMode),
             .content = random.enumValue(Content),
             .length = random.enumValue(Length),
             .seed = random.int(u64),
@@ -380,7 +413,7 @@ test "Layer D: a fixed-seed pseudo-random sample of further combinations" {
     }
 }
 
-test "Decoder accepts a seek table written by flac, with placeholders" {
+test "Flac.read accepts a seek table written by flac, with placeholders" {
     try requireFlac();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -391,16 +424,9 @@ test "Decoder accepts a seek table written by flac, with placeholders" {
     const samples = try generateSamples(allocator, .{ .block_size = 20480, .content = .ramp, .length = .block_multiple });
     defer freeSamples(allocator, samples);
 
-    var encoded: std.Io.Writer.Allocating = .init(allocator);
-    defer encoded.deinit();
-    try encoder.encode(allocator, &encoded.writer, @ptrCast(samples), .{
-        .sample_rate = baseline.sample_rate,
-        .bits_per_sample = baseline.bits_per_sample,
-        .block_size = 4096,
-        .subframe_mode = .fixed0,
-        .stream_info_mode = .complete,
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
+    const encoded = try writeCase(allocator, @ptrCast(samples), .{ .block_size = 4096 });
+    defer allocator.free(encoded);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded });
 
     // Asking for more points than there are frames makes several of them fall
     // in one frame, and `flac` turns the duplicates into placeholders.
@@ -418,18 +444,18 @@ test "Decoder accepts a seek table written by flac, with placeholders" {
     defer allocator.free(bytes);
 
     var reader: std.Io.Reader = .fixed(bytes);
-    var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
-    defer decoder.deinit();
+    const flac = try Flac.read(allocator, &reader);
+    defer flac.deinit(allocator);
 
     var points: usize = 0;
     var placeholders: usize = 0;
-    for (decoder.stream.seek_table.?.points) |point| {
+    for (seekTable(flac).points) |point| {
         if (point.sample_number == std.math.maxInt(u64)) placeholders += 1 else points += 1;
     }
     try std.testing.expect(points > 1);
     try std.testing.expect(placeholders > 0);
 
-    try checkDecoder(bytes, samples);
+    try checkRead(bytes, samples);
 }
 
 /// Sample rates for `flac` to write: one with a dedicated frame header code,
@@ -444,7 +470,7 @@ const flac_sample_rates = [_]struct { sample_rate: u20, in_frame_header: bool }{
     .{ .sample_rate = 1048575, .in_frame_header = false },
 };
 
-test "Decoder accepts the sample rates that flac writes, and rejects a STREAMINFO that differs" {
+test "Flac.read accepts the sample rates that flac writes, and rejects a STREAMINFO that differs" {
     try requireFlac();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -498,27 +524,27 @@ test "Decoder accepts the sample rates that flac writes, and rejects a STREAMINF
 
         // Make sure that `flac` wrote the frame header form this case is about.
         var reader: std.Io.Reader = .fixed(bytes);
-        var decoder = try ziggyflac.stream.Decoder.init(allocator, &reader);
-        defer decoder.deinit();
-        const frame = (try decoder.stream.nextFrame(&reader, allocator)).?;
+        const container = try flacontainer.Stream.read(&reader, allocator);
+        defer container.deinit(allocator);
+        const frame = (try container.nextFrame(&reader, allocator)).?;
         defer frame.deinit(allocator);
         const stated: ?u32 = if (case.in_frame_header) case.sample_rate else null;
         try std.testing.expectEqual(stated, frame.header.sample_rate);
 
-        try checkDecoder(bytes, samples);
+        try checkRead(bytes, samples);
 
         // Flip the lowest bit of STREAMINFO's sample rate, which follows the
         // marker, the block header, and the block and frame size bounds.
         bytes[20] ^= 0x10;
         if (case.in_frame_header) {
-            try std.testing.expectError(error.SampleRateMismatch, checkDecoder(bytes, samples));
+            try std.testing.expectError(error.SampleRateMismatch, checkRead(bytes, samples));
         } else {
-            try checkDecoder(bytes, samples);
+            try checkRead(bytes, samples);
         }
     }
 }
 
-test "Decoder accepts a file written by flac, at every bit depth" {
+test "Flac.read accepts a file written by flac, at every bit depth" {
     try requireFlac();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -533,16 +559,9 @@ test "Decoder accepts a file written by flac, at every bit depth" {
         const samples = try generateSamples(allocator, case);
         defer freeSamples(allocator, samples);
 
-        var encoded: std.Io.Writer.Allocating = .init(allocator);
-        defer encoded.deinit();
-        try encoder.encode(allocator, &encoded.writer, @ptrCast(samples), .{
-            .sample_rate = case.sample_rate,
-            .bits_per_sample = case.bits_per_sample,
-            .block_size = case.block_size,
-            .subframe_mode = case.subframe_mode,
-            .stream_info_mode = case.stream_info_mode,
-        });
-        try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded.written() });
+        const encoded = try writeCase(allocator, @ptrCast(samples), case);
+        defer allocator.free(encoded);
+        try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = encoded });
 
         const result = try std.process.run(allocator, io, .{
             .argv = &.{ "flac", "--silent", "--force", "--lax", "--output-name=out.flac", "in.flac" },
@@ -557,6 +576,110 @@ test "Decoder accepts a file written by flac, at every bit depth" {
         const bytes = try tmp.dir.readFileAlloc(io, "out.flac", allocator, .unlimited);
         defer allocator.free(bytes);
 
-        try checkDecoder(bytes, samples);
+        try checkRead(bytes, samples);
+    }
+}
+
+/// Runs `argv` in `dir` and returns what it writes to stdout. Free the result
+/// with `allocator`.
+fn run(allocator: std.mem.Allocator, dir: std.Io.Dir, argv: []const []const u8) ![]u8 {
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer allocator.free(result.stderr);
+    errdefer allocator.free(result.stdout);
+    if (!result.term.success()) {
+        std.debug.print("{s} failed ({any}): {s}\n", .{ argv[0], result.term, result.stderr });
+        return error.CommandFailed;
+    }
+    return result.stdout;
+}
+
+test "flac seeks and reads the metadata in a file written again after flac wrote it" {
+    try requireFlac();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Noise, then silence, so that the FIXED frames differ in size.
+    const samples = try generateSamples(allocator, .{ .block_size = 32768, .length = .block_multiple });
+    defer freeSamples(allocator, samples);
+    for (samples) |channel| @memset(channel[20000..40000], 0);
+
+    const source = try writeCase(allocator, @ptrCast(samples), .{});
+    defer allocator.free(source);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.flac", .data = source });
+    allocator.free(try run(allocator, tmp.dir, &.{
+        "flac",
+        "--silent",
+        "--force",
+        "--seekpoint=20x",
+        "--padding=100",
+        "--tag=TITLE=a title",
+        "--output-name=libflac.flac",
+        "in.flac",
+    }));
+    const original = try tmp.dir.readFileAlloc(io, "libflac.flac", allocator, .unlimited);
+    defer allocator.free(original);
+
+    var reader: std.Io.Reader = .fixed(original);
+    const flac = try Flac.read(allocator, &reader);
+    defer flac.deinit(allocator);
+
+    for (subframe_modes) |subframe_mode| {
+        for (stream_info_modes) |stream_info_mode| {
+            var written: std.Io.Writer.Allocating = .init(allocator);
+            defer written.deinit();
+            // A block size that differs from the one of `flac`, so every point moves.
+            try flac.write(&written.writer, .{
+                .allocator = allocator,
+                .subframe_mode = subframe_mode,
+                .stream_info_mode = stream_info_mode,
+                .block_size = 1000,
+            });
+            try tmp.dir.writeFile(io, .{ .sub_path = "out.flac", .data = written.written() });
+
+            // `flac` seeks with the SEEKTABLE to reach `--skip`, which it only
+            // accepts when STREAMINFO states the total sample count.
+            if (stream_info_mode == .complete) {
+                const skip = 50001;
+                allocator.free(try run(allocator, tmp.dir, &.{
+                    "flac",
+                    "--decode",
+                    "--silent",
+                    "--force",
+                    "--skip=50001",
+                    "--output-name=out.wav",
+                    "out.flac",
+                }));
+                const wave = try tmp.dir.readFileAlloc(io, "out.wav", allocator, .unlimited);
+                defer allocator.free(wave);
+                const expected = try wavePcm(allocator, &.{ samples[0][skip..], samples[1][skip..] }, baseline.bits_per_sample);
+                defer allocator.free(expected);
+                try std.testing.expectEqualSlices(u8, expected, try waveData(wave));
+            } else {
+                allocator.free(try run(allocator, tmp.dir, &.{ "flac", "--test", "--silent", "out.flac" }));
+            }
+
+            const tags = try run(allocator, tmp.dir, &.{ "metaflac", "--export-tags-to=-", "out.flac" });
+            defer allocator.free(tags);
+            try std.testing.expectEqualStrings("TITLE=a title\n", tags);
+        }
+    }
+}
+
+test "flac accepts a stream without samples" {
+    try requireFlac();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+
+    for (subframe_modes) |subframe_mode| {
+        for (stream_info_modes) |stream_info_mode| {
+            const none = [_][]const i64{ &.{}, &.{} };
+            const written = try writeCase(allocator, &none, .{ .subframe_mode = subframe_mode, .stream_info_mode = stream_info_mode });
+            defer allocator.free(written);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.flac", .data = written });
+            allocator.free(try run(allocator, tmp.dir, &.{ "flac", "--test", "--silent", "in.flac" }));
+        }
     }
 }

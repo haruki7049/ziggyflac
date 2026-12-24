@@ -7,7 +7,7 @@
 //! Reading starts with `Stream.read`, which parses the metadata, and goes on
 //! with `Stream.nextFrame`, which parses one audio frame at a time. Writing is
 //! done piece by piece: `writeMarker`, `metadata.Header.write`,
-//! `metadata.StreamInfo.write`, and `audio.Frame.write`.
+//! `metadata.StreamInfo.write`, `metadata.Block.write`, and `audio.Frame.write`.
 const std = @import("std");
 const reader_buffer = @import("./flacontainer/reader_buffer.zig");
 
@@ -173,93 +173,52 @@ pub const Stream = struct {
     /// `allocator` backs every returned value, all owned by the returned
     /// `Stream` and freed together by `deinit`.
     pub fn read(reader: *std.Io.Reader, allocator: std.mem.Allocator) ReadError!Stream {
-        try reader_buffer.check(reader, min_reader_buffer_len);
-        try readMarker(reader);
+        const meta = try readMetadata(reader, allocator);
+        errdefer meta.deinit(allocator);
 
-        var stream_info: ?metadata.StreamInfo = null;
-
-        var applications: std.ArrayList(metadata.Application) = .empty;
-        errdefer {
-            for (applications.items) |application| application.deinit(allocator);
-            applications.deinit(allocator);
-        }
-        var seek_table: ?metadata.SeekTable = null;
-        errdefer if (seek_table) |value| value.deinit(allocator);
-        var vorbis_comment: ?metadata.VorbisComment = null;
-        errdefer if (vorbis_comment) |value| value.deinit(allocator);
-        var cue_sheets: std.ArrayList(metadata.CueSheet) = .empty;
-        errdefer {
-            for (cue_sheets.items) |cue_sheet| cue_sheet.deinit(allocator);
-            cue_sheets.deinit(allocator);
-        }
-        var pictures: std.ArrayList(metadata.Picture) = .empty;
-        errdefer {
-            for (pictures.items) |picture| picture.deinit(allocator);
-            pictures.deinit(allocator);
-        }
-
-        var is_last = false;
-        while (!is_last) {
-            const header = try metadata.Header.read(reader);
-            is_last = header.is_last;
-            // STREAMINFO has to be the first metadata block.
-            if (stream_info == null and header.block_type != .stream_info) return error.MissingStreamInfo;
-
-            switch (header.block_type) {
-                .stream_info => {
-                    if (stream_info != null) return error.DuplicateStreamInfo;
-                    if (header.length != metadata.StreamInfo.body_length) return error.InvalidBlockLength;
-                    stream_info = try metadata.StreamInfo.read(reader);
-                },
-                .padding => try metadata.Padding.skip(reader, header.length),
-                .application => {
-                    const application = try metadata.Application.read(reader, allocator, header.length);
-                    errdefer application.deinit(allocator);
-                    try applications.append(allocator, application);
-                },
-                .seek_table => {
-                    if (seek_table != null) return error.DuplicateSeekTable;
-                    seek_table = try metadata.SeekTable.read(reader, allocator, header.length);
-                },
-                .vorbis_comment => {
-                    if (vorbis_comment != null) return error.DuplicateVorbisComment;
-                    vorbis_comment = try readSizedBlock(metadata.VorbisComment, reader, allocator, header.length);
-                },
-                .cue_sheet => {
-                    const cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length);
-                    errdefer cue_sheet.deinit(allocator);
-                    try cue_sheets.append(allocator, cue_sheet);
-                },
-                .picture => {
-                    const picture = try readSizedBlock(metadata.Picture, reader, allocator, header.length);
-                    errdefer picture.deinit(allocator);
-                    try pictures.append(allocator, picture);
-                },
-            }
-        }
-
-        const owned_applications = try applications.toOwnedSlice(allocator);
-        // `toOwnedSlice` empties the list, so its `errdefer` no longer frees
-        // these if a conversion below fails.
-        errdefer {
-            for (owned_applications) |application| application.deinit(allocator);
-            allocator.free(owned_applications);
-        }
-        const owned_cue_sheets = try cue_sheets.toOwnedSlice(allocator);
-        errdefer {
-            for (owned_cue_sheets) |cue_sheet| cue_sheet.deinit(allocator);
-            allocator.free(owned_cue_sheets);
-        }
-
-        return .{
-            // Set by the first iteration, which only accepts STREAMINFO.
-            .stream_info = stream_info.?,
-            .applications = owned_applications,
-            .seek_table = seek_table,
-            .vorbis_comment = vorbis_comment,
-            .cue_sheets = owned_cue_sheets,
-            .pictures = try pictures.toOwnedSlice(allocator),
+        var counts: struct { applications: usize = 0, cue_sheets: usize = 0, pictures: usize = 0 } = .{};
+        for (meta.blocks) |block| switch (block) {
+            .application => counts.applications += 1,
+            .cue_sheet => counts.cue_sheets += 1,
+            .picture => counts.pictures += 1,
+            .padding, .seek_table, .vorbis_comment => {},
         };
+
+        // Everything is allocated before any block changes its owner.
+        const applications = try allocator.alloc(metadata.Application, counts.applications);
+        errdefer allocator.free(applications);
+        const cue_sheets = try allocator.alloc(metadata.CueSheet, counts.cue_sheets);
+        errdefer allocator.free(cue_sheets);
+        const pictures = try allocator.alloc(metadata.Picture, counts.pictures);
+
+        var result: Stream = .{
+            .stream_info = meta.stream_info,
+            .applications = applications,
+            .cue_sheets = cue_sheets,
+            .pictures = pictures,
+        };
+        counts = .{};
+        for (meta.blocks) |block| switch (block) {
+            // Checked to hold only zeros, and not kept.
+            .padding => {},
+            .application => |value| {
+                applications[counts.applications] = value;
+                counts.applications += 1;
+            },
+            .seek_table => |value| result.seek_table = value,
+            .vorbis_comment => |value| result.vorbis_comment = value,
+            .cue_sheet => |value| {
+                cue_sheets[counts.cue_sheets] = value;
+                counts.cue_sheets += 1;
+            },
+            .picture => |value| {
+                pictures[counts.pictures] = value;
+                counts.pictures += 1;
+            },
+        };
+        // The blocks now belong to `result`; only the list itself is freed.
+        allocator.free(meta.blocks);
+        return result;
     }
 
     /// Errors returned by `nextFrame`.
@@ -309,6 +268,86 @@ pub const Stream = struct {
         allocator.free(self.pictures);
     }
 };
+
+/// The STREAMINFO block and every other metadata block of a stream, in stream
+/// order.
+pub const Metadata = struct {
+    /// The STREAMINFO block (RFC 9639 Section 8.2), which is always the first.
+    stream_info: metadata.StreamInfo,
+    /// Every block after STREAMINFO, PADDING included, in stream order. Owned by
+    /// this `Metadata` and freed by `deinit`.
+    blocks: []metadata.Block,
+
+    /// Frees `blocks` and what each of them owns. `allocator` must be the one
+    /// passed to `readMetadata`.
+    pub fn deinit(self: Metadata, allocator: std.mem.Allocator) void {
+        for (self.blocks) |block| block.deinit(allocator);
+        allocator.free(self.blocks);
+    }
+};
+
+/// Like `Stream.read`, but keeps the metadata blocks as one list in stream
+/// order, PADDING included, so that they can be written back. Call
+/// `audio.Frame.read`, or use `Stream.read` instead, to go on to the frames.
+///
+/// The requirements on the buffer of `reader` and the errors are those of
+/// `Stream.read`.
+pub fn readMetadata(reader: *std.Io.Reader, allocator: std.mem.Allocator) Stream.ReadError!Metadata {
+    try reader_buffer.check(reader, min_reader_buffer_len);
+    try readMarker(reader);
+
+    var stream_info: ?metadata.StreamInfo = null;
+    var has_seek_table = false;
+    var has_vorbis_comment = false;
+
+    var blocks: std.ArrayList(metadata.Block) = .empty;
+    errdefer {
+        for (blocks.items) |block| block.deinit(allocator);
+        blocks.deinit(allocator);
+    }
+
+    var is_last = false;
+    while (!is_last) {
+        const header = try metadata.Header.read(reader);
+        is_last = header.is_last;
+        // STREAMINFO has to be the first metadata block.
+        if (stream_info == null and header.block_type != .stream_info) return error.MissingStreamInfo;
+
+        const block: metadata.Block = switch (header.block_type) {
+            .stream_info => {
+                if (stream_info != null) return error.DuplicateStreamInfo;
+                if (header.length != metadata.StreamInfo.body_length) return error.InvalidBlockLength;
+                stream_info = try metadata.StreamInfo.read(reader);
+                continue;
+            },
+            .padding => block: {
+                try metadata.Padding.skip(reader, header.length);
+                break :block .{ .padding = header.length };
+            },
+            .application => .{ .application = try metadata.Application.read(reader, allocator, header.length) },
+            .seek_table => block: {
+                if (has_seek_table) return error.DuplicateSeekTable;
+                has_seek_table = true;
+                break :block .{ .seek_table = try metadata.SeekTable.read(reader, allocator, header.length) };
+            },
+            .vorbis_comment => block: {
+                if (has_vorbis_comment) return error.DuplicateVorbisComment;
+                has_vorbis_comment = true;
+                break :block .{ .vorbis_comment = try readSizedBlock(metadata.VorbisComment, reader, allocator, header.length) };
+            },
+            .cue_sheet => .{ .cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length) },
+            .picture => .{ .picture = try readSizedBlock(metadata.Picture, reader, allocator, header.length) },
+        };
+        errdefer block.deinit(allocator);
+        try blocks.append(allocator, block);
+    }
+
+    return .{
+        // Set by the first iteration, which only accepts STREAMINFO.
+        .stream_info = stream_info.?,
+        .blocks = try blocks.toOwnedSlice(allocator),
+    };
+}
 
 /// Reads a metadata block body of `length` bytes from `reader` with
 /// `Block.read`, for the block types whose `read` does not take the length.
