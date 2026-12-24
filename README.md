@@ -5,9 +5,9 @@ A [FLAC](https://xiph.org/flac/) (Free Lossless Audio Codec) library written in 
 It is made of two modules, one layered on the other:
 
 - **`flacontainer`**: the low-level container layer. It parses and writes the raw structure of a FLAC stream (the `fLaC` marker, metadata blocks, and audio frames with their subframes) without interpreting the audio.
-- **`ziggyflac`**: the high-level sample layer. It turns the parsed structure into PCM samples (decoding) and PCM samples into a FLAC stream (encoding). It builds on `flacontainer`.
+- **`ziggyflac`**: the high-level sample layer. It reads a whole stream into floating point samples, and writes them back. It builds on `flacontainer`.
 
-The encoder is deliberately minimal: it produces correct streams, not small ones (see [Encoding](#encoding)).
+Writing is deliberately minimal: it produces correct streams, not small ones (see [Encoding](#encoding)).
 
 ## Requirements
 
@@ -31,9 +31,19 @@ exe.root_module.addImport("ziggyflac", ziggyflac_dep.module("ziggyflac"));
 
 ## Usage
 
-### Decoding example
+`ziggyflac.Flac(T)` is a FLAC stream in memory, in the same shape as `Wave(T)` of [zigggwavvv](https://github.com/haruki7049/zigggwavvv). `T` is the floating point type of the samples (`f32`, `f64`, `f80`, or `f128`), and the fields are:
 
-`ziggyflac.stream.Decoder` decodes a FLAC stream to planar PCM samples one frame at a time, so memory use does not grow with the length of the stream. It reads from any `std.Io.Reader`; this example reads from a file.
+- `sample_rate`: samples per second of one channel (`u32`).
+- `channels`: the number of channels (`u16`).
+- `bits`: bits per sample in the stream, 4 to 32 (`u16`).
+- `samples`: the samples of all channels, interleaved (`[]const T`). An integer sample is divided by the largest positive integer of `bits` bits, so it lies in `-1.0..1.0`, except that the lowest integer is slightly below `-1.0`.
+- `metadata`: every metadata block but STREAMINFO, PADDING included, in stream order (`[]const flacontainer.metadata.Block`).
+
+With `f32`, streams of up to 25 bits per sample are kept exactly. From 26 bits on, some samples are rounded, so use `f64` or a wider type.
+
+`read` takes any `*std.Io.Reader`, and `write` any `*std.Io.Writer`. Both work on the whole stream: there is no function that decodes or encodes it piece by piece.
+
+### Reading example
 
 ```zig
 const std = @import("std");
@@ -47,32 +57,21 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var file_reader = file.reader(init.io, &buffer);
 
-    // Reads the marker and the metadata blocks.
-    var decoder = try ziggyflac.stream.Decoder.init(allocator, &file_reader.interface);
-    defer decoder.deinit();
+    const flac = try ziggyflac.Flac(f32).read(allocator, &file_reader.interface);
+    defer flac.deinit(allocator);
 
-    var sample_count: u64 = 0;
-    // Each frame holds its own planar PCM: `frame.samples[channel][index]`.
-    while (try decoder.next()) |frame| {
-        defer frame.deinit(allocator);
-        sample_count += frame.samples[0].len;
-    }
-
-    const stream_info = decoder.stream.stream_info;
     std.debug.print("{} Hz, {} channels, {} bits per sample, {} samples per channel\n", .{
-        stream_info.sample_rate,
-        stream_info.channels,
-        stream_info.bits_per_sample,
-        sample_count,
+        flac.sample_rate,
+        flac.channels,
+        flac.bits,
+        flac.samples.len / flac.channels,
     });
 }
 ```
 
-There is no function that decodes a whole stream at once. To keep every sample, collect the frames that `next` returns.
+### Writing example
 
-### Encoding example
-
-Pass planar PCM samples to `ziggyflac.encoder.encode`, together with any `*std.Io.Writer`. This example writes one second of a stereo sine wave to a file.
+This example writes one second of a stereo sine wave to a file.
 
 ```zig
 const std = @import("std");
@@ -82,27 +81,30 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const sample_rate = 44100;
 
-    // `samples[channel][index]`, as signed integers of the chosen bit depth.
-    const left = try allocator.alloc(i64, sample_rate);
-    defer allocator.free(left);
-    const right = try allocator.alloc(i64, sample_rate);
-    defer allocator.free(right);
-    for (left, right, 0..) |*l, *r, i| {
-        const seconds = @as(f64, @floatFromInt(i)) / sample_rate;
-        const value: i64 = @intFromFloat(@round(@sin(2 * std.math.pi * 440 * seconds) * 20000));
-        l.* = value;
-        r.* = -value;
+    // Interleaved: left, right, left, right, ...
+    const samples = try allocator.alloc(f32, sample_rate * 2);
+    defer allocator.free(samples);
+    for (0..sample_rate) |i| {
+        const seconds = @as(f32, @floatFromInt(i)) / sample_rate;
+        const value = @sin(2 * std.math.pi * 440 * seconds) * 0.6;
+        samples[2 * i] = value;
+        samples[2 * i + 1] = -value;
     }
-    const samples = [_][]const i64{ left, right };
+
+    const flac = ziggyflac.Flac(f32).init(.{
+        .sample_rate = sample_rate,
+        .channels = 2,
+        .bits = 16,
+        .samples = samples,
+    });
 
     var file = try std.Io.Dir.cwd().createFile(init.io, "output.flac", .{});
     defer file.close(init.io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(init.io, &buffer);
 
-    try ziggyflac.encoder.encode(allocator, &file_writer.interface, &samples, .{
-        .sample_rate = sample_rate,
-        .bits_per_sample = 16,
+    try flac.write(&file_writer.interface, .{
+        .allocator = allocator,
         .subframe_mode = .fixed0,
         .stream_info_mode = .complete,
     });
@@ -112,34 +114,37 @@ pub fn main(init: std.process.Init) !void {
 
 ## Decoding
 
-What `flacontainer.Stream` and `ziggyflac.stream.Decoder` support:
+What `flacontainer.Stream` and `ziggyflac.Flac(T).read` support:
 
 - **Stream**: native FLAC (`fLaC` marker). A leading ID3v2 tag is skipped if present.
-- **Metadata blocks**: STREAMINFO, APPLICATION, SEEKTABLE, VORBIS_COMMENT, CUESHEET, and PICTURE are parsed and exposed on `flacontainer.Stream`. PADDING is skipped.
-- **STREAMINFO values**: `flacontainer.metadata.StreamInfo.read`, and so `flacontainer.Stream` and `ziggyflac.stream.Decoder`, returns `error.InvalidBlockSize` for a minimum or maximum block size below 16 or a minimum above the maximum, and `error.InvalidBitsPerSample` for a bit depth below 4. A sample rate of 0 is accepted, because RFC 9639 permits it for data that is not audio.
-- **CUESHEET values**: `flacontainer.metadata.CueSheet.read`, and so `flacontainer.Stream` and `ziggyflac.stream.Decoder`, returns `error.InvalidCueSheet` for a cuesheet that breaks a requirement of RFC 9639 Section 8.7: a missing or misplaced lead-out track, a track number that is forbidden or used twice, a track without index points (or a lead-out track with them), index point numbers that do not start at 0 or 1 and increase by 1, or a non-zero reserved bit. With the CD-DA flag set, the track numbers, the number of index points, and the 588-sample alignment of the offsets are checked too. The media catalog number, the ISRCs, and the number of lead-in samples are not checked. This check can reject a file written by the reference `flac` encoder: with `--cuesheet` on 44.1 kHz, 16-bit stereo input whose length is not a multiple of 588 samples, flac 1.5.0 clears the CD-DA flag but keeps the lead-out track number 170, while Section 8.7 requires 255 for a cuesheet that is not CD-DA.
-- **Vorbis comment field names**: `flacontainer.metadata.VorbisComment.read`, and so `flacontainer.Stream` and `ziggyflac.stream.Decoder`, returns `error.InvalidCommentFieldName` for a field whose name, the part before the first `=` or the whole field if it has none, has a byte outside 0x20-0x7E. A field without a `=` and with a valid name is accepted. The field contents and the vendor string are not checked to be valid UTF-8.
-- **PICTURE media type**: `flacontainer.metadata.Picture.read`, and so `flacontainer.Stream` and `ziggyflac.stream.Decoder`, returns `error.InvalidMimeType` for a media type with a byte outside 0x20-0x7E, a trailing NUL included. An empty media type is accepted. The description is not checked to be valid UTF-8.
-- **Frames**: fixed and variable block size streams, with all block size and sample rate codes of the frame header, including the uncommon ones. The CRC-8 of every frame header and the CRC-16 of every frame are verified. `ziggyflac.stream.Decoder` returns `error.BlockingStrategyChanged` for a frame whose blocking strategy bit differs from the first frame's, and `error.BlockingStrategyMismatch` for a fixed block size stream whose STREAMINFO minimum and maximum block sizes differ. RFC 9639 does not require the latter rejection. `flacontainer.Stream` makes neither check. `ziggyflac.stream.Decoder` also returns `error.SampleRateMismatch` for a frame whose header states a sample rate other than STREAMINFO's; a header that refers to STREAMINFO is accepted.
+- **Metadata blocks**: STREAMINFO, APPLICATION, SEEKTABLE, VORBIS_COMMENT, CUESHEET, and PICTURE are parsed and exposed on `flacontainer.Stream`, which skips PADDING. `flacontainer.readMetadata` and `Flac(T).metadata` keep every block in stream order, PADDING included.
+- **STREAMINFO values**: `flacontainer.metadata.StreamInfo.read`, and so `flacontainer.Stream` and `Flac(T).read`, returns `error.InvalidBlockSize` for a minimum or maximum block size below 16 or a minimum above the maximum, and `error.InvalidBitsPerSample` for a bit depth below 4. A sample rate of 0 is accepted, because RFC 9639 permits it for data that is not audio.
+- **CUESHEET values**: `flacontainer.metadata.CueSheet.read`, and so `flacontainer.Stream` and `Flac(T).read`, returns `error.InvalidCueSheet` for a cuesheet that breaks a requirement of RFC 9639 Section 8.7: a missing or misplaced lead-out track, a track number that is forbidden or used twice, a track without index points (or a lead-out track with them), index point numbers that do not start at 0 or 1 and increase by 1, or a non-zero reserved bit. With the CD-DA flag set, the track numbers, the number of index points, and the 588-sample alignment of the offsets are checked too. The media catalog number, the ISRCs, and the number of lead-in samples are not checked. This check can reject a file written by the reference `flac` encoder: with `--cuesheet` on 44.1 kHz, 16-bit stereo input whose length is not a multiple of 588 samples, flac 1.5.0 clears the CD-DA flag but keeps the lead-out track number 170, while Section 8.7 requires 255 for a cuesheet that is not CD-DA.
+- **Vorbis comment field names**: `flacontainer.metadata.VorbisComment.read`, and so `flacontainer.Stream` and `Flac(T).read`, returns `error.InvalidCommentFieldName` for a field whose name, the part before the first `=` or the whole field if it has none, has a byte outside 0x20-0x7E. A field without a `=` and with a valid name is accepted. The field contents and the vendor string are not checked to be valid UTF-8.
+- **PICTURE media type**: `flacontainer.metadata.Picture.read`, and so `flacontainer.Stream` and `Flac(T).read`, returns `error.InvalidMimeType` for a media type with a byte outside 0x20-0x7E, a trailing NUL included. An empty media type is accepted. The description is not checked to be valid UTF-8.
+- **Frames**: fixed and variable block size streams, with all block size and sample rate codes of the frame header, including the uncommon ones. The CRC-8 of every frame header and the CRC-16 of every frame are verified. `Flac(T).read` returns `error.BlockingStrategyChanged` for a frame whose blocking strategy bit differs from the first frame's, and `error.BlockingStrategyMismatch` for a fixed block size stream whose STREAMINFO minimum and maximum block sizes differ. RFC 9639 does not require the latter rejection. `flacontainer.Stream` makes neither check. `Flac(T).read` also returns `error.SampleRateMismatch` for a frame whose header states a sample rate other than STREAMINFO's; a header that refers to STREAMINFO is accepted.
 - **Subframes**: CONSTANT, VERBATIM, FIXED (orders 0 to 4), and LPC (orders 1 to 32), including wasted bits.
-- **Channels**: independent (1 to 8 channels), left/side, right/side, and mid/side. Decorrelation is undone, so the result is always one array per channel.
-- **Output**: planar `i64` samples. Bit depths up to 32 are supported; the tests cover 8, 12, 16, 20, 24, and 32 bits per sample. `ziggyflac.stream.Decoder` returns `error.BitsPerSampleMismatch` for a frame whose header declares a bit depth other than STREAMINFO's, so a stream that changes its bit depth is rejected (RFC 9639 permits this), and `error.SampleOutOfRange` for a frame with a decoded sample that does not fit the bit depth. `flacontainer.Stream` does not make these checks.
-- **Frame length**: `ziggyflac.stream.Decoder` returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum block size, and for a frame below the minimum block size (every frame of 1 to 15 samples included) that another frame follows. Only the last frame may be that short, so the error for it is returned by the call after the one that returns the short frame. `flacontainer.Stream` does not make this check.
-- **Total sample count**: unless STREAMINFO declares it as 0 (unknown), `ziggyflac.stream.Decoder` returns `error.SampleCountMismatch` for a frame that exceeds it, and at the end of a stream that holds fewer samples, such as a file cut at a frame boundary. `flacontainer.Stream` does not make this check.
-- **MD5 signature**: unless STREAMINFO's MD5 signature is all zeros (unknown), `ziggyflac.stream.Decoder` compares it with the decoded samples and returns `error.Md5Mismatch` at the end of a stream that does not match it, in place of `null`. Every frame has been returned by then. `flacontainer.Stream` does not make this check.
-- **Frame and sample numbers**: `ziggyflac.stream.Decoder` returns `error.CodedNumberMismatch` for a frame whose coded number is not the number of frames (fixed block size) or samples (variable block size) preceding it, so missing, repeated, or reordered frames are rejected, as is a stream that starts in the middle of a longer one without renumbered frames. `flacontainer.Stream` does not make this check.
+- **Channels**: independent (1 to 8 channels), left/side, right/side, and mid/side. Decorrelation is undone, so the result always holds the channels themselves.
+- **Output**: interleaved samples of type `T` (see [Usage](#usage)). Bit depths up to 32 are supported; the tests cover 8, 12, 16, 20, 24, and 32 bits per sample. `Flac(T).read` returns `error.BitsPerSampleMismatch` for a frame whose header declares a bit depth other than STREAMINFO's, so a stream that changes its bit depth is rejected (RFC 9639 permits this), and `error.SampleOutOfRange` for a frame with a decoded sample that does not fit the bit depth. `flacontainer.Stream` does not make these checks.
+- **Frame length**: `Flac(T).read` returns `error.InvalidBlockSize` for a frame above STREAMINFO's maximum block size, and for a frame below the minimum block size (every frame of 1 to 15 samples included) that another frame follows. Only the last frame may be that short. `flacontainer.Stream` does not make this check.
+- **Total sample count**: unless STREAMINFO declares it as 0 (unknown), `Flac(T).read` returns `error.SampleCountMismatch` for a frame that exceeds it, and at the end of a stream that holds fewer samples, such as a file cut at a frame boundary. `flacontainer.Stream` does not make this check.
+- **MD5 signature**: unless STREAMINFO's MD5 signature is all zeros (unknown), `Flac(T).read` compares it with the decoded samples and returns `error.Md5Mismatch` at the end of a stream that does not match it. `flacontainer.Stream` does not make this check.
+- **Frame and sample numbers**: `Flac(T).read` returns `error.CodedNumberMismatch` for a frame whose coded number is not the number of frames (fixed block size) or samples (variable block size) preceding it, so missing, repeated, or reordered frames are rejected, as is a stream that starts in the middle of a longer one without renumbered frames. `flacontainer.Stream` does not make this check.
 
 ## Encoding
 
-What `ziggyflac.encoder.encode` writes:
+What `ziggyflac.Flac(T).write` writes:
 
-- **Stream**: the `fLaC` marker, a STREAMINFO block, and the audio frames. No other metadata block is written.
-- **Subframes**: only VERBATIM and FIXED of order 0, chosen for the whole stream with `Options.subframe_mode`. FIXED order 0 stores the samples themselves, Rice coded with a per-subframe parameter and a single partition. A block containing the sample -2^31 (at 32 bits per sample) falls back to VERBATIM, as RFC 9639 Section 9.2.7.3 requires.
+- **Stream**: the `fLaC` marker, a STREAMINFO block, the blocks of `metadata` in their order, and the audio frames.
+- **Sample values**: a sample `s` is written as `s` times the largest positive integer of `bits` bits, rounded to the nearest integer with ties away from zero, and clamped to the signed range of `bits` bits. So the lowest integer (-32768 at 16 bits) is written for the value that `read` returns for it, and values beyond the range are clamped. NaN and infinity are rejected with `error.NonFiniteSample`.
+- **Metadata**: every block is written as it is, PADDING included, except SEEKTABLE. Each seek point is moved to the written frame that holds its sample, because the frames differ from the ones it was made for. A point that would repeat the frame of the one before it, or whose sample is past the end, becomes a placeholder. The table keeps its size. Sample offsets in a CUESHEET are not touched.
+- **Subframes**: only VERBATIM and FIXED of order 0, chosen for the whole stream with `WriteOptions.subframe_mode`. FIXED order 0 stores the samples themselves, Rice coded with a per-subframe parameter and a single partition. A block containing the sample -2^31 (at 32 bits per sample) falls back to VERBATIM, as RFC 9639 Section 9.2.7.3 requires.
 - **Channels**: independent only, 1 to 8 channels. There is no stereo decorrelation.
-- **Blocks**: a fixed block size, `Options.block_size` (16 to 65535, 4096 by default), with only the last frame shorter. There is no variable block size.
+- **Blocks**: a fixed block size, `WriteOptions.block_size` (16 to 65535, 4096 by default), with only the last frame shorter. There is no variable block size.
 - **Bit depth**: 4 to 32 bits per sample.
-- **STREAMINFO**: `Options.stream_info_mode` chooses between `.complete` (minimum and maximum frame size, total sample count, and MD5 signature filled in) and `.unknown` (the values RFC 9639 defines as "not known": 0, and an all-zero MD5 signature). The block sizes are always set, to `Options.block_size`.
-- **Memory**: each frame is written as soon as it is encoded, so the encoder holds one frame at a time. The exception is `.fixed0` with `.complete`: STREAMINFO comes first but holds the frame sizes, which are only known once the frames are encoded, so the whole stream is encoded in memory before anything is written. The output `*std.Io.Writer` only receives sequential writes. The input samples are still passed all at once.
+- **STREAMINFO**: `WriteOptions.stream_info_mode` chooses between `.complete` (minimum and maximum frame size, total sample count, and MD5 signature filled in) and `.unknown` (the values RFC 9639 defines as "not known": 0, and an all-zero MD5 signature). The block sizes are always set, to `WriteOptions.block_size`.
+- **No samples**: the stream has no audio frames. Its total sample count of 0 also means "unknown" in RFC 9639.
+- **Memory**: the samples are converted and each frame is written one block at a time. The exception is `.fixed0` together with `.complete` or with a SEEKTABLE that has a point to place: what comes before the frames then depends on their sizes, so the whole stream is encoded in memory before anything is written. The output `*std.Io.Writer` only receives sequential writes.
 - **Compression**: not a goal. There are no predictors beyond FIXED order 0.
 
 The output is not guaranteed to be in the FLAC streamable subset (RFC 9639 Section 7). It is only when all of these hold:
@@ -152,14 +157,14 @@ Any other sample rate or bit depth is written as a reference to STREAMINFO in th
 
 ## Known limitations
 
-- There is no seeking. SEEKTABLE blocks are parsed, but not used.
-- `ziggyflac.stream.Decoder` cannot decode variable block size streams written before July 2007, such as those of Flake 0.11. They do not set the blocking strategy bit (RFC 9639 Appendix B.1), so they look like fixed block size streams whose STREAMINFO minimum and maximum block sizes differ, and `next` returns `error.BlockingStrategyMismatch`. File 27 in the `subset` folder of the [IETF FLAC test files](https://github.com/ietf-wg-cellar/flac-test-files) is one: the reference `flac` 1.5.0 decodes it, and `flacontainer.Stream` reads its frames.
+- There is no seeking. SEEKTABLE blocks are parsed and written, but not used for reading.
+- `Flac(T).read` and `write` hold the whole stream in memory. A leading ID3v2 tag is skipped by `read` and is not written back.
+- `Flac(T).read` cannot decode variable block size streams written before July 2007, such as those of Flake 0.11. They do not set the blocking strategy bit (RFC 9639 Appendix B.1), so they look like fixed block size streams whose STREAMINFO minimum and maximum block sizes differ, and it returns `error.BlockingStrategyMismatch`. File 27 in the `subset` folder of the [IETF FLAC test files](https://github.com/ietf-wg-cellar/flac-test-files) is one: the reference `flac` 1.5.0 decodes it, and `flacontainer.Stream` reads its frames.
 - Every metadata block except PADDING, PICTURE included, is held in memory until `deinit`.
 - Ogg FLAC is not supported: only native FLAC streams are read.
 - Metadata blocks of a reserved type (RFC 9639 Section 8.1) are not skipped; they make `Stream.read` fail with `error.InvalidBlockType`.
-- The encoder only writes VERBATIM and FIXED order 0 subframes, with independent channels and a fixed block size, so its output is larger than that of a real FLAC encoder.
-- The encoder writes no metadata block other than STREAMINFO.
-- The encoder's output is not guaranteed to be in the streamable subset (see [Encoding](#encoding)).
+- `Flac(T).write` only writes VERBATIM and FIXED order 0 subframes, with independent channels and a fixed block size, so its output is larger than that of a real FLAC encoder.
+- The output of `write` is not guaranteed to be in the streamable subset (see [Encoding](#encoding)).
 
 ## Development
 
@@ -173,7 +178,7 @@ treefmt          # formats Zig, Nix, Markdown, GitHub Actions, and shell files
 
 ### Interoperability tests
 
-`tests/interop/` holds tests that encode PCM with `ziggyflac.encoder.encode`, decode the stream with the reference `flac` decoder, and compare its output with the original samples. They run as part of `zig build test`, over a layered parameter matrix (every bit depth, channel count, block size, and sample rate code, several contents and lengths, and a fixed-seed pseudo-random sample of further combinations).
+`tests/interop/` holds tests that write PCM with `ziggyflac.Flac(T).write`, decode the stream with the reference `flac` decoder, and compare its output with the original samples. They also read files written by `flac`, with a seek table and tags, and write them again. They run as part of `zig build test`, over a layered parameter matrix (every bit depth, channel count, block size, and sample rate code, several contents and lengths, and a fixed-seed pseudo-random sample of further combinations).
 
 `flac` is a test-time tool only; the library has no C dependency. The build option `-Dflac-interop` chooses what happens when `flac` is not on `PATH`:
 

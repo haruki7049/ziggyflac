@@ -90,6 +90,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "flacontainer", .module = flacontainer },
                 .{ .name = "ziggyflac", .module = ziggyflac },
                 .{ .name = "build_options", .module = interop_options.createModule() },
             },
