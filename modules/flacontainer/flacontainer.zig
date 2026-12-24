@@ -118,9 +118,11 @@ pub const Stream = struct {
     /// The VORBIS_COMMENT block, if present (RFC 9639 permits at most one).
     /// Owned by this `Stream` and freed by `deinit`.
     vorbis_comment: ?metadata.VorbisComment = null,
-    /// The CUESHEET block, if present (RFC 9639 permits at most one). Owned
-    /// by this `Stream` and freed by `deinit`.
-    cue_sheet: ?metadata.CueSheet = null,
+    /// Every CUESHEET block, in stream order (RFC 9639 does not limit their
+    /// number). Owned by this `Stream` and freed by `deinit`. Defaults to
+    /// empty, for callers building a `Stream` value directly instead of
+    /// through `read` (e.g. in tests).
+    cue_sheets: []metadata.CueSheet = &.{},
     /// Every PICTURE block, in stream order (RFC 9639 permits zero or
     /// more). Owned by this `Stream` and freed by `deinit`. Defaults to
     /// empty, for callers building a `Stream` value directly instead of
@@ -153,8 +155,6 @@ pub const Stream = struct {
             DuplicateSeekTable,
             /// A second VORBIS_COMMENT block appeared (RFC 9639 permits at most one).
             DuplicateVorbisComment,
-            /// A second CUESHEET block appeared (RFC 9639 permits at most one).
-            DuplicateCueSheet,
             /// The buffer of the reader holds fewer than 16 bytes, and the
             /// reader is not a `std.Io.Reader.fixed` one. Nothing has been
             /// read from it.
@@ -187,8 +187,11 @@ pub const Stream = struct {
         errdefer if (seek_table) |value| value.deinit(allocator);
         var vorbis_comment: ?metadata.VorbisComment = null;
         errdefer if (vorbis_comment) |value| value.deinit(allocator);
-        var cue_sheet: ?metadata.CueSheet = null;
-        errdefer if (cue_sheet) |value| value.deinit(allocator);
+        var cue_sheets: std.ArrayList(metadata.CueSheet) = .empty;
+        errdefer {
+            for (cue_sheets.items) |cue_sheet| cue_sheet.deinit(allocator);
+            cue_sheets.deinit(allocator);
+        }
         var pictures: std.ArrayList(metadata.Picture) = .empty;
         errdefer {
             for (pictures.items) |picture| picture.deinit(allocator);
@@ -223,8 +226,9 @@ pub const Stream = struct {
                     vorbis_comment = try readSizedBlock(metadata.VorbisComment, reader, allocator, header.length);
                 },
                 .cue_sheet => {
-                    if (cue_sheet != null) return error.DuplicateCueSheet;
-                    cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length);
+                    const cue_sheet = try readSizedBlock(metadata.CueSheet, reader, allocator, header.length);
+                    errdefer cue_sheet.deinit(allocator);
+                    try cue_sheets.append(allocator, cue_sheet);
                 },
                 .picture => {
                     const picture = try readSizedBlock(metadata.Picture, reader, allocator, header.length);
@@ -236,10 +240,15 @@ pub const Stream = struct {
 
         const owned_applications = try applications.toOwnedSlice(allocator);
         // `toOwnedSlice` empties the list, so its `errdefer` no longer frees
-        // these if the conversion of `pictures` below fails.
+        // these if a conversion below fails.
         errdefer {
             for (owned_applications) |application| application.deinit(allocator);
             allocator.free(owned_applications);
+        }
+        const owned_cue_sheets = try cue_sheets.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_cue_sheets) |cue_sheet| cue_sheet.deinit(allocator);
+            allocator.free(owned_cue_sheets);
         }
 
         return .{
@@ -248,7 +257,7 @@ pub const Stream = struct {
             .applications = owned_applications,
             .seek_table = seek_table,
             .vorbis_comment = vorbis_comment,
-            .cue_sheet = cue_sheet,
+            .cue_sheets = owned_cue_sheets,
             .pictures = try pictures.toOwnedSlice(allocator),
         };
     }
@@ -294,7 +303,8 @@ pub const Stream = struct {
         allocator.free(self.applications);
         if (self.seek_table) |value| value.deinit(allocator);
         if (self.vorbis_comment) |value| value.deinit(allocator);
-        if (self.cue_sheet) |value| value.deinit(allocator);
+        for (self.cue_sheets) |cue_sheet| cue_sheet.deinit(allocator);
+        allocator.free(self.cue_sheets);
         for (self.pictures) |picture| picture.deinit(allocator);
         allocator.free(self.pictures);
     }
@@ -800,7 +810,7 @@ test "Stream.read parses a real CUESHEET metadata block" {
     // `--cuesheet=`. `metadata.CueSheet.read` itself is already unit-tested
     // with hand-crafted bytes; this confirms `Stream.read` walks past a real
     // CUESHEET block, and that its data is actually retrievable via
-    // `Stream.cue_sheet`.
+    // `Stream.cue_sheets`.
     const bytes = @embedFile("testdata/cuesheet.flac");
     var reader: std.Io.Reader = .fixed(bytes);
 
@@ -814,10 +824,36 @@ test "Stream.read parses a real CUESHEET metadata block" {
 
     // flac's cuesheet import adds the lead-out track (170, CD-DA convention)
     // after the one track imported from the .cue file.
-    try std.testing.expectEqual(@as(usize, 2), stream.cue_sheet.?.tracks.len);
-    try std.testing.expectEqual(@as(u8, 1), stream.cue_sheet.?.tracks[0].number);
-    try std.testing.expectEqual(@as(usize, 1), stream.cue_sheet.?.tracks[0].indices.len);
-    try std.testing.expectEqual(@as(u8, 170), stream.cue_sheet.?.tracks[1].number);
+    try std.testing.expectEqual(@as(usize, 1), stream.cue_sheets.len);
+    const tracks = stream.cue_sheets[0].tracks;
+    try std.testing.expectEqual(@as(usize, 2), tracks.len);
+    try std.testing.expectEqual(@as(u8, 1), tracks[0].number);
+    try std.testing.expectEqual(@as(usize, 1), tracks[0].indices.len);
+    try std.testing.expectEqual(@as(u8, 170), tracks[1].number);
+}
+
+/// A whole CUESHEET block, header included, of a cuesheet that is not CD-DA
+/// and has only its lead-out track, for tests only. It is 432 bytes long, too
+/// long for `testBlock`.
+fn testLeadOutCueSheetBlock(comptime is_last: bool, comptime lead_out_offset: u8) []const u8 {
+    const header = [_]u8{ if (is_last) 0x85 else 0x05, 0x00, 0x01, 0xb0 };
+    // Media catalog number, lead-in, flags, and reserved bytes, then the
+    // number of tracks, and the offset, number, and remaining fields of one.
+    return &(header ++ @as([395]u8, @splat(0)) ++ [_]u8{1} ++ @as([7]u8, @splat(0)) ++
+        [_]u8{ lead_out_offset, 255 } ++ @as([27]u8, @splat(0)));
+}
+
+test "Stream.read keeps every CUESHEET block in stream order" {
+    const bytes = comptime test_stream_start ++
+        testLeadOutCueSheetBlock(false, 1) ++
+        testLeadOutCueSheetBlock(true, 2);
+    var reader: std.Io.Reader = .fixed(bytes);
+    const stream = try Stream.read(&reader, std.testing.allocator);
+    defer stream.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), stream.cue_sheets.len);
+    try std.testing.expectEqual(@as(u64, 1), stream.cue_sheets[0].tracks[0].offset);
+    try std.testing.expectEqual(@as(u64, 2), stream.cue_sheets[1].tracks[0].offset);
 }
 
 test "Stream.read parses a frame-header sample rate requiring the 8-bit kHz escape" {
@@ -1044,17 +1080,13 @@ fn readAndFree(allocator: std.mem.Allocator, bytes: []const u8) !void {
 }
 
 test "Stream.read frees everything when an allocation fails" {
-    // Two APPLICATION blocks, two PICTURE blocks, and one of each other block
-    // that allocates.
+    // Two APPLICATION, CUESHEET, and PICTURE blocks, and one of each other
+    // block that allocates.
     const application = "test" ++ [_]u8{0x01};
     // One seek point: sample 0, offset 0, 1 sample.
     const seek_point = @as([17]u8, @splat(0)) ++ [_]u8{0x01};
     // Vendor "v" and the single comment "A=b", lengths in little-endian.
     const vorbis_comment = [_]u8{ 1, 0, 0, 0, 'v', 1, 0, 0, 0, 3, 0, 0, 0, 'A', '=', 'b' };
-    // A CUESHEET of 432 bytes, too long for `testBlock`: not CD-DA, and only
-    // the lead-out track, number 255.
-    const cue_sheet = [_]u8{ 0x05, 0x00, 0x01, 0xb0 } ++ @as([395]u8, @splat(0)) ++ [_]u8{1} ++
-        @as([8]u8, @splat(0)) ++ [_]u8{255} ++ @as([27]u8, @splat(0));
     // A front cover with a 1-byte MIME type, description, and data.
     const picture = [_]u8{ 0, 0, 0, 3, 0, 0, 0, 1, 'm', 0, 0, 0, 1, 'd' } ++
         @as([16]u8, @splat(0)) ++ [_]u8{ 0, 0, 0, 1, 0xff };
@@ -1063,7 +1095,8 @@ test "Stream.read frees everything when an allocation fails" {
         testBlock(false, .application, application.len, application) ++
         testBlock(false, .seek_table, seek_point.len, &seek_point) ++
         testBlock(false, .vorbis_comment, vorbis_comment.len, &vorbis_comment) ++
-        cue_sheet ++
+        testLeadOutCueSheetBlock(false, 0) ++
+        testLeadOutCueSheetBlock(false, 0) ++
         testBlock(false, .picture, picture.len, &picture) ++
         testBlock(true, .picture, picture.len, &picture);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, readAndFree, .{@as([]const u8, bytes)});
