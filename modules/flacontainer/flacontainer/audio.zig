@@ -414,6 +414,9 @@ pub const Residual = struct {
         /// The predictor order is not smaller than
         /// `block_size >> partition_order` (RFC 9639 Section 9.2.7).
         InvalidPredictorOrder,
+        /// `sample_count` is not `block_size - predictor_order`, the number of
+        /// residual samples the partitions hold (RFC 9639 Section 9.2.7).
+        SampleCountMismatch,
         /// A Rice-coded value is outside the range every residual must fall
         /// in (RFC 9639 Section 9.2.7.3).
         ResidualOutOfRange,
@@ -455,7 +458,9 @@ pub const Residual = struct {
         }
     }
 
-    /// Reads the residual for `sample_count` values (`block_size - predictor_order`).
+    /// Reads the residual for `sample_count` values. `sample_count` must be
+    /// `block_size - predictor_order`, otherwise this returns
+    /// `error.SampleCountMismatch`.
     pub fn read(
         bits: *BitReader,
         allocator: std.mem.Allocator,
@@ -480,6 +485,9 @@ pub const Residual = struct {
         // The warmup samples are taken out of the first partition, which must
         // still hold at least one residual sample.
         if (predictor_order >= block_size >> shift) return error.InvalidPredictorOrder;
+        // The partitions fill exactly this many values: fewer would overrun
+        // `values`, and more would leave its end unwritten.
+        if (sample_count != block_size - predictor_order) return error.SampleCountMismatch;
 
         const values = try allocator.alloc(i32, sample_count);
         errdefer allocator.free(values);
@@ -1931,6 +1939,23 @@ test "Residual.write round-trips through Residual.read for both parameter widths
         const parsed = try Residual.read(&bits, std.testing.allocator, count, 0, count);
         defer parsed.deinit(std.testing.allocator);
         try std.testing.expectEqualSlices(i32, case.values, parsed.values);
+    }
+}
+
+test "Residual.read rejects a sample count that contradicts the block size and predictor order" {
+    // 4-bit method, partition order 0, Rice parameter 0, then 16 zero residuals.
+    const bytes = [_]u8{ 0x00, 0x3f, 0xff, 0xc0 };
+    // Too few would overrun `values`, too many would leave its end unwritten.
+    for ([_]usize{ 0, 13, 15 }) |sample_count| {
+        var reader: std.Io.Reader = .fixed(&bytes);
+        var source = RecordingByteSource{ .reader = &reader, .allocator = std.testing.allocator };
+        defer source.deinit();
+        var bits = BitReader{ .source = &source };
+        // 16 samples with predictor order 2 hold exactly 14 residuals.
+        try std.testing.expectError(
+            error.SampleCountMismatch,
+            Residual.read(&bits, std.testing.allocator, 16, 2, sample_count),
+        );
     }
 }
 
