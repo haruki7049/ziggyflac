@@ -769,6 +769,175 @@ pub const Picture = struct {
     }
 };
 
+/// One metadata block after STREAMINFO, as `flacontainer.readMetadata` returns
+/// it: the block types of RFC 9639 Sections 8.3-8.8.
+pub const Block = union(enum) {
+    /// A PADDING block (Section 8.3): the length of its body, which is all
+    /// zeros.
+    padding: u24,
+    /// An APPLICATION block (Section 8.4).
+    application: Application,
+    /// A SEEKTABLE block (Section 8.5).
+    seek_table: SeekTable,
+    /// A VORBIS_COMMENT block (Section 8.6).
+    vorbis_comment: VorbisComment,
+    /// A CUESHEET block (Section 8.7).
+    cue_sheet: CueSheet,
+    /// A PICTURE block (Section 8.8).
+    picture: Picture,
+
+    /// Frees what the block owns. `allocator` must be the one that the block
+    /// was allocated with.
+    pub fn deinit(self: Block, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .padding => {},
+            inline else => |block| block.deinit(allocator),
+        }
+    }
+
+    /// Errors returned by `length`: the block breaks a rule that reading it
+    /// back would reject.
+    pub const LengthError = error{
+        /// The body is longer than the 24-bit length of a block header can
+        /// state (RFC 9639 Section 8.1).
+        InvalidBlockLength,
+        /// The sample numbers of a SEEKTABLE are not in ascending order, one of
+        /// them is repeated, or a placeholder point is followed by another kind
+        /// of point (Section 8.5.1).
+        InvalidSeekPointOrder,
+        /// A VORBIS_COMMENT field name has a byte outside 0x20-0x7E (Section 8.6).
+        InvalidCommentFieldName,
+        /// The CUESHEET breaks a rule of Section 8.7.
+        InvalidCueSheet,
+        /// The media type of a PICTURE has a byte outside 0x20-0x7E (Section 8.8).
+        InvalidMimeType,
+    };
+
+    /// The length in bytes of the body that `write` writes, after checking the
+    /// block against the rules that reading it checks.
+    pub fn length(self: Block) LengthError!u24 {
+        const bytes: usize = switch (self) {
+            .padding => |len| len,
+            .application => |block| 4 + block.data.len,
+            .seek_table => |block| bytes: {
+                const placeholder = std.math.maxInt(u64);
+                for (block.points, 0..) |point, i| {
+                    if (i == 0) continue;
+                    if (point.sample_number != placeholder and point.sample_number <= block.points[i - 1].sample_number)
+                        return error.InvalidSeekPointOrder;
+                }
+                break :bytes block.points.len * SeekTable.point_size;
+            },
+            .vorbis_comment => |block| bytes: {
+                var total: usize = 4 + block.vendor.len + 4;
+                for (block.comments) |comment| {
+                    try VorbisComment.checkFieldName(comment);
+                    total += 4 + comment.len;
+                }
+                break :bytes total;
+            },
+            .cue_sheet => |block| bytes: {
+                try CueSheet.checkTracks(block.tracks, block.is_cd);
+                // The track and index point counts are one byte each.
+                if (block.tracks.len > std.math.maxInt(u8)) return error.InvalidCueSheet;
+                var total: usize = 396;
+                for (block.tracks) |track| {
+                    if (track.indices.len > std.math.maxInt(u8)) return error.InvalidCueSheet;
+                    total += 36 + 12 * track.indices.len;
+                }
+                break :bytes total;
+            },
+            .picture => |block| bytes: {
+                for (block.mime_type) |byte| {
+                    if (byte < 0x20 or byte > 0x7e) return error.InvalidMimeType;
+                }
+                break :bytes 8 * 4 + block.mime_type.len + block.description.len + block.data.len;
+            },
+        };
+        return std.math.cast(u24, bytes) orelse error.InvalidBlockLength;
+    }
+
+    /// Errors returned by `write`.
+    pub const WriteError = std.Io.Writer.Error || LengthError;
+
+    /// Writes the block header and the body to `writer`. `is_last` marks the
+    /// last metadata block before the first frame. Nothing is written if
+    /// `length` fails.
+    pub fn write(self: Block, writer: *std.Io.Writer, is_last: bool) WriteError!void {
+        const body_len = try self.length();
+        try (Header{
+            .is_last = is_last,
+            .block_type = switch (self) {
+                .padding => .padding,
+                .application => .application,
+                .seek_table => .seek_table,
+                .vorbis_comment => .vorbis_comment,
+                .cue_sheet => .cue_sheet,
+                .picture => .picture,
+            },
+            .length = body_len,
+        }).write(writer);
+
+        switch (self) {
+            .padding => |len| try writer.splatByteAll(0, len),
+            .application => |block| {
+                try writer.writeAll(&block.id);
+                try writer.writeAll(block.data);
+            },
+            .seek_table => |block| for (block.points) |point| {
+                try writer.writeInt(u64, point.sample_number, .big);
+                try writer.writeInt(u64, point.stream_offset, .big);
+                try writer.writeInt(u16, point.frame_samples, .big);
+            },
+            .vorbis_comment => |block| {
+                // The only little-endian integers of the format.
+                try writer.writeInt(u32, @intCast(block.vendor.len), .little);
+                try writer.writeAll(block.vendor);
+                try writer.writeInt(u32, @intCast(block.comments.len), .little);
+                for (block.comments) |comment| {
+                    try writer.writeInt(u32, @intCast(comment.len), .little);
+                    try writer.writeAll(comment);
+                }
+            },
+            .cue_sheet => |block| {
+                try writer.writeAll(&block.media_catalog_number);
+                try writer.writeInt(u64, block.lead_in_samples, .big);
+                try writer.writeByte(if (block.is_cd) 0x80 else 0);
+                try writer.splatByteAll(0, 258);
+                try writer.writeByte(@intCast(block.tracks.len));
+                for (block.tracks) |track| {
+                    try writer.writeInt(u64, track.offset, .big);
+                    try writer.writeByte(track.number);
+                    try writer.writeAll(&track.isrc);
+                    const non_audio: u8 = if (track.is_audio) 0 else 0x80;
+                    const pre_emphasis: u8 = if (track.pre_emphasis) 0x40 else 0;
+                    try writer.writeByte(non_audio | pre_emphasis);
+                    try writer.splatByteAll(0, 13);
+                    try writer.writeByte(@intCast(track.indices.len));
+                    for (track.indices) |index| {
+                        try writer.writeInt(u64, index.offset, .big);
+                        try writer.writeByte(index.number);
+                        try writer.splatByteAll(0, 3);
+                    }
+                }
+            },
+            .picture => |block| {
+                try writer.writeInt(u32, @backingInt(block.picture_type), .big);
+                try writer.writeInt(u32, @intCast(block.mime_type.len), .big);
+                try writer.writeAll(block.mime_type);
+                try writer.writeInt(u32, @intCast(block.description.len), .big);
+                try writer.writeAll(block.description);
+                try writer.writeInt(u32, block.width, .big);
+                try writer.writeInt(u32, block.height, .big);
+                try writer.writeInt(u32, block.depth, .big);
+                try writer.writeInt(u32, block.colors, .big);
+                try writer.writeInt(u32, @intCast(block.data.len), .big);
+                try writer.writeAll(block.data);
+            },
+        }
+    }
+};
+
 test "each BlockHeader has u7 value" {
     try std.testing.expectEqual(@backingInt(BlockHeader.stream_info), 0);
     try std.testing.expectEqual(@backingInt(BlockHeader.padding), 1);
