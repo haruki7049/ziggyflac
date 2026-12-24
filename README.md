@@ -144,11 +144,11 @@ What `ziggyflac.encoder.encode` writes:
 
 The output is not guaranteed to be in the FLAC streamable subset (RFC 9639 Section 7). It is only when all of these hold:
 
-- the sample rate is one of 8, 16, 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4, or 192 kHz,
+- the sample rate is at most 65535 Hz, or a multiple of 10 Hz no greater than 655350 Hz,
 - the bit depth is one of 8, 12, 16, 20, 24, or 32,
 - the block size is at most 16384, and at most 4608 if the sample rate is 48 kHz or lower.
 
-Any other sample rate or bit depth is written as a reference to STREAMINFO instead of a frame header code, and any larger block size exceeds the limits above.
+Any other sample rate or bit depth is written as a reference to STREAMINFO in the frame header, and any larger block size exceeds the limits above.
 
 ## Known limitations
 

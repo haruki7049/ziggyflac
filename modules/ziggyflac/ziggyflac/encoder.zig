@@ -31,10 +31,11 @@ pub const StreamInfoMode = enum {
 pub const Options = struct {
     /// Sample rate in Hz. Must be in 1-1048575 (RFC 9639 Section 8.2).
     ///
-    /// Only 8, 16, 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4, and 192 kHz have
-    /// a dedicated frame header code (Section 9.1.2). Any other rate is
-    /// written as a reference to STREAMINFO, which makes the stream fall
-    /// outside the streamable subset (Section 7).
+    /// Frame headers state the rate, with a dedicated code or as an uncommon
+    /// sample rate (Sections 9.1.2 and 9.1.7), when it is at most 65535 Hz or
+    /// a multiple of 10 Hz up to 655350 Hz. Any other rate is written as a
+    /// reference to STREAMINFO, which makes the stream fall outside the
+    /// streamable subset (Section 7).
     sample_rate: u20,
     /// Bits per sample, 4-32 (RFC 9639 Section 8.2).
     ///
@@ -268,12 +269,19 @@ fn frameHeader(channels: usize, length: usize, frame_number: u36, options: Optio
     return .{
         .blocking_strategy = .fixed,
         .block_size = @intCast(length),
-        // Rates and depths without a dedicated code refer to STREAMINFO.
-        .sample_rate = if (audio.FrameHeader.sampleRateCode(options.sample_rate) != null) options.sample_rate else null,
+        // A rate that no code can hold, and a depth without a dedicated code,
+        // refer to STREAMINFO.
+        .sample_rate = if (frameHeaderHolds(options.sample_rate)) options.sample_rate else null,
         .channel_assignment = .{ .independent = @intCast(channels) },
         .bits_per_sample = if (audio.FrameHeader.bitsPerSampleCode(options.bits_per_sample) != null) options.bits_per_sample else null,
         .coded_number = frame_number,
     };
+}
+
+/// Whether a frame header can state `sample_rate` itself.
+fn frameHeaderHolds(sample_rate: u20) bool {
+    return audio.FrameHeader.sampleRateCode(sample_rate) != null or
+        audio.FrameHeader.uncommonSampleRateCode(sample_rate) != null;
 }
 
 /// The size in bytes of the frame that `header` starts when every subframe is
@@ -515,7 +523,7 @@ test "encode round-trips one to eight channels" {
 }
 
 test "encode round-trips sample rates with and without a dedicated code" {
-    const rates = [_]u20{ 8000, 11025, 12345, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 1, 1048575 };
+    const rates = [_]u20{ 8000, 11025, 12340, 12345, 16000, 22050, 24000, 32000, 37000, 44100, 48000, 88200, 96000, 176400, 192000, 655350, 1, 65537, 1048575 };
     for (rates) |rate| {
         const samples = try generateSamples(std.testing.allocator, 1, 40, 16, rate);
         defer freeSamples(std.testing.allocator, samples);
@@ -529,11 +537,12 @@ test "encode round-trips sample rates with and without a dedicated code" {
     }
 }
 
-test "encode refers to STREAMINFO only for rates and depths without a dedicated code" {
+test "encode refers to STREAMINFO only for values the frame header cannot state" {
     const allocator = std.testing.allocator;
-    const cases = [_]struct { rate: u20, depth: u6 }{
+    const cases = [_]struct { rate: u20, depth: u6, states_rate: bool = true }{
         .{ .rate = 44100, .depth = 16 },
-        .{ .rate = 12345, .depth = 16 },
+        .{ .rate = 11025, .depth = 16 },
+        .{ .rate = 65537, .depth = 16, .states_rate = false },
         .{ .rate = 44100, .depth = 9 },
     };
     for (cases) |case| {
@@ -550,7 +559,8 @@ test "encode refers to STREAMINFO only for rates and depths without a dedicated 
         defer parsed.deinit(allocator);
 
         const header = parsed.items[0].header;
-        try std.testing.expectEqual(audio.FrameHeader.sampleRateCode(case.rate) != null, header.sample_rate != null);
+        const stated: ?u32 = if (case.states_rate) case.rate else null;
+        try std.testing.expectEqual(stated, header.sample_rate);
         try std.testing.expectEqual(audio.FrameHeader.bitsPerSampleCode(case.depth) != null, header.bits_per_sample != null);
     }
 }
