@@ -78,8 +78,11 @@ const block_sizes = [_]u16{ 16, 192, 255, 256, 257, 576, 4096, 4608, 16384, 3276
 
 /// Sample rates with a dedicated frame header code (RFC 9639 Section 9.1.2)...
 const coded_sample_rates = [_]u20{ 8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+/// ... rates at the limits of the uncommon sample rate codes (in kHz, in tens
+/// of Hz, and in Hz)...
+const uncommon_sample_rates = [_]u20{ 1, 11025, 12340, 37000, 65535, 255000, 256000, 655350 };
 /// ... and rates that are written as a reference to STREAMINFO.
-const referenced_sample_rates = [_]u20{ 1, 11025, 12340, 1048575 };
+const referenced_sample_rates = [_]u20{ 65537, 655360, 1048575 };
 
 const subframe_modes = [_]encoder.SubframeMode{ .verbatim, .fixed0 };
 const stream_info_modes = [_]encoder.StreamInfoMode{ .complete, .unknown };
@@ -285,7 +288,7 @@ fn layerA(allocator: std.mem.Allocator) ![]Case {
     for (block_sizes) |block_size| {
         try cases.append(allocator, .{ .block_size = block_size });
     }
-    for (coded_sample_rates ++ referenced_sample_rates) |sample_rate| {
+    for (coded_sample_rates ++ uncommon_sample_rates ++ referenced_sample_rates) |sample_rate| {
         try cases.append(allocator, .{ .sample_rate = sample_rate });
     }
     return cases.toOwnedSlice(allocator);

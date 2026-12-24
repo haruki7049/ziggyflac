@@ -918,6 +918,28 @@ test "Stream.read parses a frame-header sample rate requiring the tenths-of-Hz e
     try std.testing.expectEqual(@as(?u32, 12_340), read.frames[0].header.sample_rate);
 }
 
+test "FrameHeader.write reproduces flac's frame headers for uncommon sample rates" {
+    for ([_][]const u8{
+        @embedFile("testdata/rate37000.flac"),
+        @embedFile("testdata/rate11025.flac"),
+        @embedFile("testdata/rate12340.flac"),
+    }) |bytes| {
+        var reader: std.Io.Reader = .fixed(bytes);
+        const stream = try Stream.read(&reader, std.testing.allocator);
+        defer stream.deinit(std.testing.allocator);
+
+        // `reader` now stands at the first frame.
+        const frame = bytes[reader.seek..];
+        var frame_reader: std.Io.Reader = .fixed(frame);
+        const header = try audio.FrameHeader.read(&frame_reader, std.testing.allocator);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        try header.write(std.testing.allocator, &out);
+        try std.testing.expectEqualSlices(u8, frame[0..frame_reader.seek], out.items);
+    }
+}
+
 test "Stream.read parses a frame whose bits-per-sample is inherited from STREAMINFO" {
     // Every fixture elsewhere in this test suite (and every real-encoder
     // fixture inspected while working through #73/#85) codes bits-per-sample

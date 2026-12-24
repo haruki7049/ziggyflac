@@ -977,9 +977,9 @@ pub const FrameHeader = struct {
         /// The block size is 0, which no block size code can express (RFC 9639
         /// Section 9.1.1).
         InvalidBlockSize,
-        /// `sample_rate` has no dedicated sample rate code; pass `null` to
-        /// refer to STREAMINFO instead (RFC 9639 Section 9.1.2). `write`
-        /// never emits the uncommon sample rate codes.
+        /// `sample_rate` has neither a dedicated sample rate code nor an
+        /// uncommon one that can hold it; pass `null` to refer to STREAMINFO
+        /// instead (RFC 9639 Section 9.1.2).
         UnsupportedSampleRate,
         /// `bits_per_sample` has no dedicated bit depth code; pass `null` to
         /// refer to STREAMINFO instead (RFC 9639 Section 9.1.4).
@@ -1012,6 +1012,24 @@ pub const FrameHeader = struct {
         };
     }
 
+    /// The 4-bit sample rate code (RFC 9639 Section 9.1.2, Table 15) that
+    /// stores `sample_rate` at the end of the frame header (Section 9.1.7), or
+    /// `null` if none can hold it.
+    ///
+    /// Code 0b1100 stores a multiple of 1000 Hz up to 255000 Hz in 8 bits,
+    /// code 0b1110 a multiple of 10 Hz up to 655350 Hz in 16 bits, and code
+    /// 0b1101 any rate up to 65535 Hz in 16 bits. The first of these, in that
+    /// order, that can hold the rate is returned.
+    ///
+    /// A rate with a dedicated code (`sampleRateCode`) may be returned here as
+    /// well. `write` prefers the dedicated code, which takes no extra bytes.
+    pub fn uncommonSampleRateCode(sample_rate: u32) ?u4 {
+        if (sample_rate % 1000 == 0 and sample_rate / 1000 <= std.math.maxInt(u8)) return 12;
+        if (sample_rate % 10 == 0 and sample_rate / 10 <= std.math.maxInt(u16)) return 14;
+        if (sample_rate <= std.math.maxInt(u16)) return 13;
+        return null;
+    }
+
     /// The 3-bit bit depth code (RFC 9639 Section 9.1.4, Table 17) of a bit
     /// depth that has a dedicated code, or `null` if it has none.
     pub fn bitsPerSampleCode(bits_per_sample: u6) ?u3 {
@@ -1030,10 +1048,12 @@ pub const FrameHeader = struct {
     /// trailing CRC-8 (Section 9.1.8), to `out`, the inverse of `read`.
     ///
     /// A block size without a dedicated code is written as an uncommon block
-    /// size: 8 bits for sizes up to 256 and 16 bits above. A `null`
-    /// `sample_rate` or `bits_per_sample` is written as the code that refers
-    /// to STREAMINFO. Block sizes of 1-15 are only valid in the last frame of
-    /// a stream (Section 9.1.6); that rule is the caller's to uphold.
+    /// size: 8 bits for sizes up to 256 and 16 bits above. A sample rate
+    /// without a dedicated code is written as an uncommon sample rate, with
+    /// the code `uncommonSampleRateCode` returns. A `null` `sample_rate` or
+    /// `bits_per_sample` is written as the code that refers to STREAMINFO.
+    /// Block sizes of 1-15 are only valid in the last frame of a stream
+    /// (Section 9.1.6); that rule is the caller's to uphold.
     ///
     /// `out` already containing bytes is fine: only the bytes appended by this
     /// call are covered by the CRC-8. On error, `out` may hold a partial header.
@@ -1060,7 +1080,7 @@ pub const FrameHeader = struct {
         };
 
         const sample_rate_code: u4 = if (self.sample_rate) |rate|
-            sampleRateCode(rate) orelse return error.UnsupportedSampleRate
+            sampleRateCode(rate) orelse uncommonSampleRateCode(rate) orelse return error.UnsupportedSampleRate
         else
             0;
         const sample_size_code: u3 = if (self.bits_per_sample) |depth|
@@ -1089,6 +1109,14 @@ pub const FrameHeader = struct {
             7 => try bits.writeBits(self.block_size - 1, 16),
             else => {},
         }
+        // An uncommon sample rate follows the uncommon block size (Section
+        // 9.1.7).
+        if (self.sample_rate) |rate| switch (sample_rate_code) {
+            12 => try bits.writeBits(rate / 1000, 8),
+            13 => try bits.writeBits(rate, 16),
+            14 => try bits.writeBits(rate / 10, 16),
+            else => {},
+        };
 
         // The header is a whole number of bytes at this point, so the CRC-8
         // covers exactly the bytes appended since `start`.
@@ -1806,6 +1834,84 @@ test "FrameHeader.write round-trips every dedicated sample rate and bit depth" {
     };
 }
 
+test "FrameHeader.write puts an uncommon sample rate after the uncommon block size" {
+    const cases = [_]struct { rate: u32, code: u8, stored: []const u8 }{
+        .{ .rate = 37_000, .code = 0x0c, .stored = &.{37} },
+        .{ .rate = 11_025, .code = 0x0d, .stored = &.{ 0x2b, 0x11 } },
+        .{ .rate = 12_340, .code = 0x0e, .stored = &.{ 0x04, 0xd2 } },
+    };
+    for (cases) |case| {
+        // Block size 100 -> code 0110, mono, 16 bits, frame number 0.
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(std.testing.allocator);
+        try expected.appendSlice(std.testing.allocator, &.{ 0xff, 0xf8, 0x60 | case.code, 0x08, 0x00, 99 });
+        try expected.appendSlice(std.testing.allocator, case.stored);
+        try expected.append(std.testing.allocator, HeaderCrc.hash(expected.items));
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        try (FrameHeader{
+            .blocking_strategy = .fixed,
+            .block_size = 100,
+            .sample_rate = case.rate,
+            .channel_assignment = .{ .independent = 1 },
+            .bits_per_sample = 16,
+            .coded_number = 0,
+        }).write(std.testing.allocator, &out);
+        try std.testing.expectEqualSlices(u8, expected.items, out.items);
+    }
+}
+
+test "FrameHeader.write round-trips uncommon sample rates at the limits of each code" {
+    const cases = [_]struct { rate: u32, code: u4 }{
+        .{ .rate = 0, .code = 12 },
+        .{ .rate = 1_000, .code = 12 },
+        .{ .rate = 255_000, .code = 12 },
+        .{ .rate = 256_000, .code = 14 },
+        .{ .rate = 10, .code = 14 },
+        .{ .rate = 65_530, .code = 14 },
+        .{ .rate = 655_350, .code = 14 },
+        .{ .rate = 1, .code = 13 },
+        .{ .rate = 65_535, .code = 13 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(@as(?u4, case.code), FrameHeader.uncommonSampleRateCode(case.rate));
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        const header = FrameHeader{
+            .blocking_strategy = .fixed,
+            .block_size = 4096,
+            .sample_rate = case.rate,
+            .channel_assignment = .{ .independent = 2 },
+            .bits_per_sample = 16,
+            .coded_number = 0,
+        };
+        try header.write(std.testing.allocator, &out);
+        var reader: std.Io.Reader = .fixed(out.items);
+        try std.testing.expectEqual(header, try FrameHeader.read(&reader, std.testing.allocator));
+    }
+}
+
+test "FrameHeader.write rejects sample rates that no code can hold" {
+    // Above 65535 Hz and not a multiple of 10 Hz, or above 655350 Hz.
+    for ([_]u32{ 65_537, 655_351, 655_360, 1_048_575 }) |rate| {
+        try std.testing.expectEqual(@as(?u4, null), FrameHeader.sampleRateCode(rate));
+        try std.testing.expectEqual(@as(?u4, null), FrameHeader.uncommonSampleRateCode(rate));
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        try std.testing.expectError(error.UnsupportedSampleRate, (FrameHeader{
+            .blocking_strategy = .fixed,
+            .block_size = 4096,
+            .sample_rate = rate,
+            .channel_assignment = .{ .independent = 2 },
+            .bits_per_sample = 16,
+            .coded_number = 0,
+        }).write(std.testing.allocator, &out));
+    }
+}
+
 test "FrameHeader.write round-trips coded numbers of every length" {
     const numbers = [_]u36{ 0, 127, 128, 2047, 2048, 65535, 65536, 0x1fffff, 0x200000, 0x3ffffff, 0x4000000, 0x7fffffff, 0x80000000, 0xfffffffff };
     for (numbers) |number| {
@@ -1859,7 +1965,7 @@ test "FrameHeader.write rejects values the header cannot express" {
     header.block_size = 0;
     try std.testing.expectError(error.InvalidBlockSize, header.write(std.testing.allocator, &out));
     header = base;
-    header.sample_rate = 12345;
+    header.sample_rate = 1048575;
     try std.testing.expectError(error.UnsupportedSampleRate, header.write(std.testing.allocator, &out));
     header = base;
     header.bits_per_sample = 9;
