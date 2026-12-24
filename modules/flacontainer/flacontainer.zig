@@ -499,6 +499,14 @@ test "Stream.read rejects a PADDING block with a byte that is not zero" {
     try expectReadError(error.InvalidPadding, bytes);
 }
 
+test "Stream.read rejects a PICTURE media type that is not printable ASCII" {
+    // Picture type, the media type "a\n", an empty description, four zero
+    // fields, and no data.
+    const picture = "\x00\x00\x00\x03" ++ "\x00\x00\x00\x02a\n" ++ @as([24]u8, @splat(0));
+    const bytes = comptime test_stream_start ++ testBlock(true, .picture, picture.len, picture);
+    try expectReadError(error.InvalidMimeType, bytes);
+}
+
 test "Stream.read reports a stream that ends inside a block as EndOfStream" {
     const bytes = comptime test_stream_start ++ testBlock(true, .vorbis_comment, 12, &[_]u8{ 4, 0, 0, 0, 't', 'e' });
     try expectReadError(error.EndOfStream, bytes);
