@@ -139,7 +139,7 @@ What `ziggyflac.encoder.encode` writes:
 - **Blocks**: a fixed block size, `Options.block_size` (16 to 65535, 4096 by default), with only the last frame shorter. There is no variable block size.
 - **Bit depth**: 4 to 32 bits per sample.
 - **STREAMINFO**: `Options.stream_info_mode` chooses between `.complete` (minimum and maximum frame size, total sample count, and MD5 signature filled in) and `.unknown` (the values RFC 9639 defines as "not known": 0, and an all-zero MD5 signature). The block sizes are always set, to `Options.block_size`.
-- **Memory**: the whole stream is encoded in memory before anything is written, because STREAMINFO comes first but depends on the frames. The output `*std.Io.Writer` therefore only receives sequential writes.
+- **Memory**: each frame is written as soon as it is encoded, so the encoder holds one frame at a time. The exception is `.fixed0` with `.complete`: STREAMINFO comes first but holds the frame sizes, which are only known once the frames are encoded, so the whole stream is encoded in memory before anything is written. The output `*std.Io.Writer` only receives sequential writes. The input samples are still passed all at once.
 - **Compression**: not a goal. There are no predictors beyond FIXED order 0.
 
 The output is not guaranteed to be in the FLAC streamable subset (RFC 9639 Section 7). It is only when all of these hold:
