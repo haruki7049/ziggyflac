@@ -247,7 +247,7 @@ fn encodeFrame(
     const subframes = try allocator.alloc(audio.Subframe, samples.len);
     var built: usize = 0;
     defer {
-        for (subframes[0..built]) |subframe| subframe.deinit(allocator);
+        for (subframes[0..built]) |subframe| freeSubframe(allocator, subframe);
         allocator.free(subframes);
     }
     for (samples) |channel| {
@@ -294,8 +294,9 @@ fn verbatimFrameSize(
     return scratch.items.len + (body_bits + 7) / 8 + 2;
 }
 
-/// Builds the subframe for one channel's `block` of samples. The returned
-/// subframe owns its memory, freed by `Subframe.deinit` with `allocator`.
+/// Builds the subframe for one channel's `block` of samples. A VERBATIM
+/// subframe borrows `block` instead of copying it, so the returned subframe
+/// must be freed with `freeSubframe`, not `Subframe.deinit`.
 fn buildSubframe(allocator: std.mem.Allocator, block: []const i64, mode: SubframeMode) EncodeError!audio.Subframe {
     if (mode == .fixed0 and fitsResidualRange(block)) {
         const values = try allocator.alloc(i32, block.len);
@@ -315,8 +316,18 @@ fn buildSubframe(allocator: std.mem.Allocator, block: []const i64, mode: Subfram
 
     return .{
         .header = .{ .subframe_type = .verbatim, .wasted_bits = 0 },
-        .body = .{ .verbatim = try allocator.dupe(i64, block) },
+        // Writing a frame only reads the samples, so the const cast is safe.
+        .body = .{ .verbatim = @constCast(block) },
     };
+}
+
+/// Frees what `buildSubframe` allocated for `subframe`.
+fn freeSubframe(allocator: std.mem.Allocator, subframe: audio.Subframe) void {
+    switch (subframe.body) {
+        // The samples belong to the caller of `encode`.
+        .verbatim => {},
+        else => subframe.deinit(allocator),
+    }
 }
 
 /// Whether every sample of `block` is usable as a residual value as is:
