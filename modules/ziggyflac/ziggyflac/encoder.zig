@@ -102,11 +102,17 @@ pub const EncodeError = std.mem.Allocator.Error ||
 /// stream, in playback order, the same layout as `stream.DecodedFrame.samples`.
 /// Every channel must hold the same number of samples, at least one.
 ///
-/// The whole stream is encoded in memory (owned by `allocator`, and freed
-/// before returning) and only then written, because STREAMINFO precedes the
-/// frames but depends on them. `writer` therefore only ever receives
-/// sequential writes, and may be a file, a socket, or a buffer alike. On an
-/// error, `writer` may or may not have received data.
+/// `writer` only ever receives sequential writes, so it may be a file, a
+/// socket, or a buffer alike.
+///
+/// Each frame is written as soon as it is encoded, and `allocator` only has to
+/// hold one frame at a time, except with `SubframeMode.fixed0` together with
+/// `StreamInfoMode.complete`: STREAMINFO precedes the frames but holds their
+/// sizes, which are only known once they are encoded, so the whole stream is
+/// encoded in memory and only then written.
+///
+/// Invalid input is rejected before anything is written. After any other
+/// error, `writer` may have received a partial stream.
 pub fn encode(
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
@@ -120,26 +126,6 @@ pub fn encode(
     const frame_count = (total_samples + block_size - 1) / block_size;
     if (frame_count - 1 > std.math.maxInt(u31)) return error.TooManyFrames;
 
-    var frames: std.ArrayList(u8) = .empty;
-    defer frames.deinit(allocator);
-
-    var min_frame_size: usize = std.math.maxInt(usize);
-    var max_frame_size: usize = 0;
-    var start: usize = 0;
-    var frame_number: u36 = 0;
-    while (start < total_samples) : ({
-        start += block_size;
-        frame_number += 1;
-    }) {
-        const length = @min(block_size, total_samples - start);
-        const frame_start = frames.items.len;
-        try encodeFrame(allocator, &frames, samples, start, length, frame_number, options);
-
-        const frame_size = frames.items.len - frame_start;
-        min_frame_size = @min(min_frame_size, frame_size);
-        max_frame_size = @max(max_frame_size, frame_size);
-    }
-
     var stream_info = metadata.StreamInfo{
         .min_block_size = options.block_size,
         .max_block_size = options.block_size,
@@ -151,16 +137,71 @@ pub fn encode(
         .total_samples = 0,
         .md5_signature = @splat(0),
     };
-    switch (options.stream_info_mode) {
-        .complete => {
+
+    // Encoded frames that are not written yet.
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(allocator);
+
+    // The frame sizes come before the frames. Those of VERBATIM frames are
+    // known up front; those of FIXED frames only after encoding every one.
+    const buffered = options.stream_info_mode == .complete and options.subframe_mode == .fixed0;
+    if (options.stream_info_mode == .complete) {
+        stream_info.total_samples = @intCast(total_samples);
+        stream_info.md5_signature = md5Signature(samples, options.bits_per_sample);
+        if (!buffered) {
+            // Full frames differ only in the length of the coded number,
+            // which never shrinks as the number grows, so the first and the
+            // last full frame bound them all. The last frame of the stream
+            // may be shorter.
+            var min_frame_size: usize = std.math.maxInt(usize);
+            var max_frame_size: usize = 0;
+            for ([_]usize{ 0, frame_count -| 2, frame_count - 1 }) |index| {
+                const length = @min(block_size, total_samples - index * block_size);
+                const header = frameHeader(samples.len, length, @intCast(index), options);
+                const frame_size = try verbatimFrameSize(allocator, &pending, header, options.bits_per_sample);
+                min_frame_size = @min(min_frame_size, frame_size);
+                max_frame_size = @max(max_frame_size, frame_size);
+            }
+            pending.clearRetainingCapacity();
             stream_info.min_frame_size = std.math.cast(u24, min_frame_size) orelse return error.FrameTooLarge;
             stream_info.max_frame_size = std.math.cast(u24, max_frame_size) orelse return error.FrameTooLarge;
-            stream_info.total_samples = @intCast(total_samples);
-            stream_info.md5_signature = md5Signature(samples, options.bits_per_sample);
-        },
-        .unknown => {},
+        }
+    }
+    if (!buffered) try writeStreamStart(writer, stream_info);
+
+    var min_frame_size: usize = std.math.maxInt(usize);
+    var max_frame_size: usize = 0;
+    var start: usize = 0;
+    var frame_number: u36 = 0;
+    while (start < total_samples) : ({
+        start += block_size;
+        frame_number += 1;
+    }) {
+        const length = @min(block_size, total_samples - start);
+        const frame_start = pending.items.len;
+        try encodeFrame(allocator, &pending, samples, start, length, frame_number, options);
+
+        if (buffered) {
+            const frame_size = pending.items.len - frame_start;
+            min_frame_size = @min(min_frame_size, frame_size);
+            max_frame_size = @max(max_frame_size, frame_size);
+        } else {
+            try writer.writeAll(pending.items);
+            pending.clearRetainingCapacity();
+        }
     }
 
+    if (buffered) {
+        stream_info.min_frame_size = std.math.cast(u24, min_frame_size) orelse return error.FrameTooLarge;
+        stream_info.max_frame_size = std.math.cast(u24, max_frame_size) orelse return error.FrameTooLarge;
+        try writeStreamStart(writer, stream_info);
+        try writer.writeAll(pending.items);
+    }
+}
+
+/// Writes what precedes the frames: the `fLaC` marker and the STREAMINFO block
+/// (RFC 9639 Sections 6 and 8.2).
+fn writeStreamStart(writer: *std.Io.Writer, stream_info: metadata.StreamInfo) EncodeError!void {
     try flacontainer.writeMarker(writer);
     try (metadata.Header{
         .is_last = true,
@@ -168,7 +209,6 @@ pub fn encode(
         .length = metadata.StreamInfo.body_length,
     }).write(writer);
     try stream_info.write(writer);
-    try writer.writeAll(frames.items);
 }
 
 /// Checks everything `encode` relies on before any output is produced.
@@ -216,18 +256,42 @@ fn encodeFrame(
     }
 
     const frame = audio.Frame{
-        .header = .{
-            .blocking_strategy = .fixed,
-            .block_size = @intCast(length),
-            // Rates and depths without a dedicated code refer to STREAMINFO.
-            .sample_rate = if (audio.FrameHeader.sampleRateCode(options.sample_rate) != null) options.sample_rate else null,
-            .channel_assignment = .{ .independent = @intCast(samples.len) },
-            .bits_per_sample = if (audio.FrameHeader.bitsPerSampleCode(options.bits_per_sample) != null) options.bits_per_sample else null,
-            .coded_number = frame_number,
-        },
+        .header = frameHeader(samples.len, length, frame_number, options),
         .subframes = subframes,
     };
     try frame.write(allocator, out, options.bits_per_sample);
+}
+
+/// The header of the frame numbered `frame_number`, which holds `length`
+/// samples of each of `channels` channels.
+fn frameHeader(channels: usize, length: usize, frame_number: u36, options: Options) audio.FrameHeader {
+    return .{
+        .blocking_strategy = .fixed,
+        .block_size = @intCast(length),
+        // Rates and depths without a dedicated code refer to STREAMINFO.
+        .sample_rate = if (audio.FrameHeader.sampleRateCode(options.sample_rate) != null) options.sample_rate else null,
+        .channel_assignment = .{ .independent = @intCast(channels) },
+        .bits_per_sample = if (audio.FrameHeader.bitsPerSampleCode(options.bits_per_sample) != null) options.bits_per_sample else null,
+        .coded_number = frame_number,
+    };
+}
+
+/// The size in bytes of the frame that `header` starts when every subframe is
+/// VERBATIM. `scratch` is overwritten with the header, to measure it.
+fn verbatimFrameSize(
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    header: audio.FrameHeader,
+    bits_per_sample: u6,
+) EncodeError!usize {
+    scratch.clearRetainingCapacity();
+    try header.write(allocator, scratch);
+    // Each subframe is an 8-bit header (Section 9.2.1) and the samples, with
+    // no extra bit for independent channels. The subframes are padded to a
+    // whole byte and followed by the CRC-16 (Section 9.3).
+    const subframe_bits = 8 + @as(usize, header.block_size) * bits_per_sample;
+    const body_bits = header.channel_assignment.channelCount() * subframe_bits;
+    return scratch.items.len + (body_bits + 7) / 8 + 2;
 }
 
 /// Builds the subframe for one channel's `block` of samples. The returned
@@ -563,6 +627,76 @@ test "encode in unknown mode writes 0 for what Section 8.2 allows to be unknown"
     try std.testing.expectEqual(@as(u24, 0), info.max_frame_size);
     try std.testing.expectEqual(@as(u36, 0), info.total_samples);
     try std.testing.expectEqualSlices(u8, &(@as([16]u8, @splat(0))), &info.md5_signature);
+}
+
+test "encode in complete mode writes the sizes of VERBATIM frames before they are encoded" {
+    const allocator = std.testing.allocator;
+    // The coded number grows to 2 bytes at frame 128 and to 3 at frame 2048,
+    // and the last frame is full or shorter.
+    for ([_]usize{ 1, 2, 128, 129, 130, 2049, 2050 }) |frame_count| {
+        for ([_]usize{ 5, 16 }) |last_length| {
+            // 9 bits, 3 channels: the subframes do not end on a byte boundary.
+            const samples = try generateSamples(allocator, 3, (frame_count - 1) * 16 + last_length, 9, 11);
+            defer freeSamples(allocator, samples);
+            const bytes = try encodeToBytes(allocator, @ptrCast(samples), .{
+                .sample_rate = 12345,
+                .bits_per_sample = 9,
+                .block_size = 16,
+                .subframe_mode = .verbatim,
+                .stream_info_mode = .complete,
+            });
+            defer allocator.free(bytes);
+
+            var reader: std.Io.Reader = .fixed(bytes);
+            const stream = try flacontainer.Stream.read(&reader, allocator);
+            defer stream.deinit(allocator);
+            const parsed = try testing.readFrames(allocator, bytes);
+            defer parsed.deinit(allocator);
+            try std.testing.expectEqual(frame_count, parsed.items.len);
+
+            var written: std.ArrayList(u8) = .empty;
+            defer written.deinit(allocator);
+            var min_frame_size: usize = std.math.maxInt(usize);
+            var max_frame_size: usize = 0;
+            for (parsed.items) |frame| {
+                const start = written.items.len;
+                try frame.write(allocator, &written, 9);
+                min_frame_size = @min(min_frame_size, written.items.len - start);
+                max_frame_size = @max(max_frame_size, written.items.len - start);
+            }
+            try std.testing.expectEqualSlices(u8, bytes[42..], written.items);
+            try std.testing.expectEqual(min_frame_size, stream.stream_info.min_frame_size);
+            try std.testing.expectEqual(max_frame_size, stream.stream_info.max_frame_size);
+        }
+    }
+}
+
+test "encode holds one frame at a time unless STREAMINFO needs the sizes of FIXED frames" {
+    const samples = try generateSamples(std.testing.allocator, 2, 64 * 4096, 16, 5);
+    defer freeSamples(std.testing.allocator, samples);
+
+    const cases = [_]struct { subframe_mode: SubframeMode, stream_info_mode: StreamInfoMode }{
+        .{ .subframe_mode = .verbatim, .stream_info_mode = .complete },
+        .{ .subframe_mode = .verbatim, .stream_info_mode = .unknown },
+        .{ .subframe_mode = .fixed0, .stream_info_mode = .unknown },
+    };
+    for (cases) |case| {
+        // The stream is about 1 MiB; one frame is about 16 KiB.
+        var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{
+            .backing_allocator = std.testing.allocator,
+            .requested_memory_limit = 256 * 1024,
+        };
+        defer std.testing.expect(limited.deinit() == .ok) catch @panic("leak");
+
+        var discarding: std.Io.Writer.Discarding = .init(&.{});
+        try encode(limited.allocator(), &discarding.writer, @ptrCast(samples), .{
+            .sample_rate = 44100,
+            .bits_per_sample = 16,
+            .subframe_mode = case.subframe_mode,
+            .stream_info_mode = case.stream_info_mode,
+        });
+        try std.testing.expect(discarding.fullCount() > 1024 * 1024 / 2);
+    }
 }
 
 test "encode computes the same MD5 signature as libFLAC for real files" {
