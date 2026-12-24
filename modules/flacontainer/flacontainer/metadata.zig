@@ -671,7 +671,8 @@ pub const PictureType = enum(u32) {
 pub const Picture = struct {
     /// The picture type (Table 13).
     picture_type: PictureType,
-    /// MIME type string, owned by this `Picture` and freed by `deinit`.
+    /// MIME type string in printable ASCII, or `-->` when `data` is a URI
+    /// of the picture, owned by this `Picture` and freed by `deinit`.
     mime_type: []u8,
     /// UTF-8 description, owned by this `Picture` and freed by `deinit`.
     description: []u8,
@@ -692,6 +693,9 @@ pub const Picture = struct {
         /// type, description and data lengths call for more bytes than it can
         /// hold (RFC 9639 Section 8.8).
         InvalidBlockLength,
+        /// The media type holds a byte outside the printable ASCII characters
+        /// 0x20-0x7E (RFC 9639 Section 8.8).
+        InvalidMimeType,
         /// The buffer of the reader is too small (see `read`).
         ReaderBufferTooSmall,
     };
@@ -721,6 +725,9 @@ pub const Picture = struct {
 
         const mime_type = try readField(reader, allocator, &remaining);
         errdefer allocator.free(mime_type);
+        for (mime_type) |byte| {
+            if (byte < 0x20 or byte > 0x7e) return error.InvalidMimeType;
+        }
 
         const description = try readField(reader, allocator, &remaining);
         errdefer allocator.free(description);
@@ -1242,6 +1249,29 @@ test "Picture.read parses metadata and owns its buffers" {
     try std.testing.expectEqual(@as(u32, 1), picture.width);
     try std.testing.expectEqual(@as(u32, 8), picture.depth);
     try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb }, picture.data);
+}
+
+/// A PICTURE body with the media type `mime_type` and every other field empty
+/// or 0, for tests only.
+fn testPictureBody(comptime mime_type: []const u8) *const [32 + mime_type.len]u8 {
+    return "\x00\x00\x00\x03" ++ "\x00\x00\x00" ++ [_]u8{mime_type.len} ++ mime_type ++ @as([24]u8, @splat(0));
+}
+
+test "Picture.read accepts a media type of printable ASCII characters" {
+    // Both ends of the range, and the text that marks the data as a URI.
+    inline for (.{ " ~", "-->" }) |mime_type| {
+        var reader: std.Io.Reader = .fixed(testPictureBody(mime_type));
+        const picture = try Picture.read(&reader, std.testing.allocator);
+        defer picture.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(mime_type, picture.mime_type);
+    }
+}
+
+test "Picture.read rejects a media type that is not printable ASCII" {
+    inline for (.{ "\x00", "image/png\x00", "image/\x1fpng", "\npng", "png\x7f", "png\x80", "\xffpng" }) |mime_type| {
+        var reader: std.Io.Reader = .fixed(testPictureBody(mime_type));
+        try std.testing.expectError(error.InvalidMimeType, Picture.read(&reader, std.testing.allocator));
+    }
 }
 
 test "Picture.read reads a field that takes more than one step" {
